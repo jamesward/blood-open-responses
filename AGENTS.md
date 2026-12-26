@@ -27,7 +27,7 @@ Follow the `zen-of-projects` Skill (its "Blood Projects" section); this file rec
 ## OpenAI and Bedrock
 
 - `openai_tests.blood` calls OpenAI's API. It passes without running unless `OPENAI_API_KEY` is set; `OPENAI_MODEL` overrides its model, `gpt-5.4-nano`. CI doesn't set it.
-- `bedrock_tests.blood` calls the real Mantle endpoint. It passes without running unless `AWS_BEARER_TOKEN_BEDROCK` and `BEDROCK_MODEL_ID` are set (`openai.gpt-oss-120b` works under `/v1`). CI doesn't set them.
+- `bedrock_tests.blood` calls the real Mantle endpoint. It passes without running unless `AWS_BEARER_TOKEN_BEDROCK` and `BEDROCK_MODEL_ID` are set (`openai.gpt-oss-120b` works under `/v1`; `google.gemma-4-31b` under `/openai/v1`, with `BEDROCK_MANTLE_API=openai`). CI doesn't set them.
 - Mantle writes `created_at` as a float (`1798302892.0`) and a function call's `id` as `item_id`. `Timestamp` and an alias on `FunctionCall.id` read them.
 - Which base path serves a model (`MantleApi`) is only in the model's card in the Bedrock user guide, so it is the program's to say.
 
