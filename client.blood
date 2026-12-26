@@ -272,14 +272,31 @@ priv fn refused(status: u16, body: str) -> openresponses.ClientError {
     openresponses.ClientError.Refused { kind: openresponses.RefusalKind.of(status), error: openresponses.ApiError { status, error } }
 }
 
-/// An Open Responses API, for code that shouldn't care where it is.
+/// An Open Responses API, for code that shouldn't care where it is. A test provides a model of its
+/// own: only `create` and `compact` need writing.
 pub service openresponses.Api {
     fn create(req: openresponses.Request) -> openresponses.Response from {} fails { openresponses.ClientError };
+    /// Like `create`, and calls `on` with every event as it arrives, the last one included. Without
+    /// a layer's own `stream` that is one event, with the finished response.
+    fn stream(req: openresponses.Request, on: openresponses.Event -> ()) -> openresponses.Response from {} fails { openresponses.ClientError } {
+        let response = openresponses.Api.create(req)?
+        on(openresponses.Event.Completed(openresponses.ResponseEvent { sequence_number: 0, response: response.clone() }))
+        response
+    }
     fn compact(req: openresponses.CompactRequest) -> openresponses.CompactedResponse from {} fails { openresponses.ClientError };
 }
 
 /// The API `client` talks to.
 pub layer openresponses.Api.Http(client: openresponses.Client): openresponses.Api needs { openresponses.ClientIo } {
     fn create(req: openresponses.Request) -> openresponses.Response fails { openresponses.ClientError } { client.create(req)? }
+    fn stream(req: openresponses.Request, on: openresponses.Event -> ()) -> openresponses.Response fails { openresponses.ClientError } {
+        let s = client.stream(req)?
+        defer openresponses.ResponseStream.close(move s)
+        loop {
+            let .Some(event) = s.next()? else { fail openresponses.ClientError.Protocol { detail: "the stream had no response" } }
+            on(event)
+            if event.terminal() is .Some(response) { return response }
+        }
+    }
     fn compact(req: openresponses.CompactRequest) -> openresponses.CompactedResponse fails { openresponses.ClientError } { client.compact(req)? }
 }

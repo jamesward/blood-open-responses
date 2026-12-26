@@ -132,6 +132,35 @@ fn weather(client: openresponses.Client, model: str) -> str needs { openresponse
 `run` stops after ten responses unless told otherwise. Its result also has the whole transcript. The model is told of a
 `FunctionFailed` and may try again.
 
+### Test without a model
+
+Code that needs `openresponses.Api` instead of a `Client` doesn't know where its model is. `Api.Http(client)` is a real
+one, `run` uses the same service, and a test can provide a stand-in:
+
+```blood
+/// The text of an answer, which `on_text` gets piece by piece.
+fn tell(model: str, question: str, on_text: str -> ()) -> str needs { openresponses.Api } fails { openresponses.ClientError } {
+    let response = openresponses.Api.stream(openresponses.Request.new(model, question)) { e =>
+        if e is .TextDelta(d) { on_text(d.delta) }
+    }?
+    response.text_output()
+}
+
+/// A model that always says the same.
+layer Oracle: openresponses.Api {
+    fn create(req: openresponses.Request) -> openresponses.Response fails { openresponses.ClientError } {
+        let text = openresponses.Part.OutputText(openresponses.OutputText { text: "Ask again later." })
+        openresponses.Response { id: "resp_1", status: .Completed, model: req.model.clone() ?? "", output: [.Message(openresponses.Message { id: "msg_1", content: [text] })] }
+    }
+    fn compact(_req: openresponses.CompactRequest) -> openresponses.CompactedResponse fails { openresponses.ClientError } {
+        fail openresponses.ClientError.Protocol { detail: "not supported" }
+    }
+}
+```
+
+`stream` returns the finished response and calls its closure with every event on the way. A stand-in may write it too, to
+give an answer in pieces; without, there is one event, with the finished response.
+
 ## Server
 
 ### Serve a model

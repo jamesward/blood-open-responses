@@ -189,3 +189,26 @@ test "functions are called until the model has what it needs, failures included"
         assert limit == 400
     }
 }
+
+/// What an API's stream says, and the text of the response it ends with.
+priv fn heard() -> (Vec<str>, str) needs { openresponses.Api } fails { openresponses.ClientError } {
+    let names: Vec<str> = []
+    let response = openresponses.Api.stream(openresponses.Request.new("m", "hi")) { e => names.push(e.name().clone()) }?
+    (names, response.text_output())
+}
+
+test "an API streams over HTTP, and a stand-in without a stream gives its response at once" {
+    provide { Curious(false) } { assert heard()? == (["response.completed"], "") }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = openresponses.Client { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1" }
+        let delta = r#"{"type":"response.output_text.delta","sequence_number":0,"item_id":"i","output_index":0,"content_index":0,"delta":"Hel","logprobs":[]}"#
+        scope {
+            let server = fork { let _ = (try answer_once(listener, reply("200 OK", "text/event-stream", "data: ${delta}\n\ndata: ${DONE}\n\n"))).ok() }
+            let r = provide { openresponses.Api.Http(client) } { try heard() }
+            std.tasks.Task.join_ok(move server)
+            assert r? == (["response.output_text.delta", "response.completed"], "")
+        }
+    }
+}

@@ -56,6 +56,26 @@ priv fn weather(client: openresponses.Client, model: str) -> str needs { openres
     }
 }
 
+// README: Test without a model
+/// The text of an answer, which `on_text` gets piece by piece.
+priv fn tell(model: str, question: str, on_text: str -> ()) -> str needs { openresponses.Api } fails { openresponses.ClientError } {
+    let response = openresponses.Api.stream(openresponses.Request.new(model, question)) { e =>
+        if e is .TextDelta(d) { on_text(d.delta) }
+    }?
+    response.text_output()
+}
+
+/// A model that always says the same.
+priv layer Oracle: openresponses.Api {
+    fn create(req: openresponses.Request) -> openresponses.Response fails { openresponses.ClientError } {
+        let text = openresponses.Part.OutputText(openresponses.OutputText { text: "Ask again later." })
+        openresponses.Response { id: "resp_1", status: .Completed, model: req.model.clone() ?? "", output: [.Message(openresponses.Message { id: "msg_1", content: [text] })] }
+    }
+    fn compact(_req: openresponses.CompactRequest) -> openresponses.CompactedResponse fails { openresponses.ClientError } {
+        fail openresponses.ClientError.Protocol { detail: "not supported" }
+    }
+}
+
 // README: Serve a model
 priv layer Parrot: openresponses.Responder {
     fn respond(turn: openresponses.Turn, mut w: openresponses.ResponseWriter) -> openresponses.Finish fails { openresponses.ApiError, openresponses.Disconnected } {
@@ -89,6 +109,9 @@ test "README: a client and a server" {
             defer std.tasks.Task.cancel(move server)
             assert haiku(client, "parrot")? == "There are 1 items so far."
             stream_text(client, openresponses.Request.new("parrot", "hi"))?
+            let heard = ""
+            provide { openresponses.Api.Http(client) } { let _ = tell("parrot", "hi", { t => heard.push(t) })? }
+            assert heard == "There are 1 items so far."
             assert weather(client, "parrot")? == "There are 1 items so far."
         }
     }
@@ -99,6 +122,10 @@ test "README: the forecast" {
         assert openresponses.Functions.call("weather", "{\"city\":\"Turin\"}")? == "It is sunny in Turin."
         assert (try openresponses.Functions.call("weather", "Turin")) is .Err(_)
     }
+}
+
+test "README: a stand-in for a model" {
+    provide { Oracle } { assert tell("oracle", "Will it rain?", { _t => {} })? == "Ask again later." }
 }
 
 test "README: a proxy hides what goes wrong with its own key" {
