@@ -1,0 +1,43 @@
+/// The client against Amazon Bedrock's Mantle endpoint. Passes without running unless
+/// `AWS_BEARER_TOKEN_BEDROCK` and `BEDROCK_MODEL_ID` are set; `BEDROCK_MANTLE_API=openai` is for
+/// models that `/openai/v1` serves.
+namespace openresponses.bedrock_tests
+
+/// Where the environment says to go, if it does.
+priv fn configured() -> Option<(openresponses.Client, str)> needs { std.sys.Env } fails { openresponses.MantleConfigError } {
+    if (std.sys.Env.var("AWS_BEARER_TOKEN_BEDROCK") ?? "").is_empty() { return .None }
+    let config = openresponses.MantleConfig.from_env()?
+    if std.sys.Env.var("BEDROCK_MANTLE_API") == .Some("openai") { config.api = .OpenAi }
+    .Some((config.client(), openresponses.mantle_model_from_env()?))
+}
+
+priv fn collect(c: openresponses.Client, req: openresponses.Request) -> openresponses.Response needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    let s = c.stream(req)?
+    defer openresponses.ResponseStream.close(move s)
+    while s.next()? is .Some(e) {
+        if e.terminal() is .Some(r) { return r.clone() }
+    }
+    fail openresponses.ClientError.Protocol { detail: "no end" }
+}
+
+@timeout(ms: 120000)
+test "bedrock: a response, whole and streamed" {
+    provide { std.sys.Host, http.tls.Live, http.DnsLookup } {
+        let .Some((client, model)) = configured()? else { return }
+        let req = openresponses.Request.new(model, "Reply with the word pong and nothing else.")
+        assert client.create(req)?.text_output().lower().contains("pong")
+        assert collect(client, req)?.text_output().lower().contains("pong")
+    }
+}
+
+@timeout(ms: 120000)
+test "bedrock: a function call and its answer" {
+    provide { std.sys.Host, http.tls.Live, http.DnsLookup } {
+        let .Some((client, model)) = configured()? else { return }
+        provide { openresponses.Api.Http(client), readme.Forecast } {
+            let run = openresponses.run(readme.weather_request(model)?)?
+            assert run.turns >= 2
+            assert run.response.text_output().lower().contains("sunny")
+        }
+    }
+}

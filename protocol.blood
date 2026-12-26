@@ -1,0 +1,399 @@
+/// Requests and responses.
+namespace openresponses
+
+/// A request's input. On the wire it may also be a string, which is one user message, or `null`.
+@derive(Eq)
+pub struct openresponses.Input {
+    pub items: Vec<openresponses.InputItem> = []
+}
+
+/// One user message of `text`.
+pub fn openresponses.Input.text(text: str) -> openresponses.Input {
+    openresponses.Input { items: [openresponses.InputItem.user(text)] }
+}
+
+impl std.Json for openresponses.Input {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.items, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.Input fails { std.json.Bad } { std.Json.from_json_at<openresponses.Input>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.Input fails { std.json.Bad } {
+        match std.Json.from_json_at<Option<openresponses.TextOr<openresponses.InputItem>>>(bytes, mut at, depth)? {
+            .None => openresponses.Input {},
+            .Some(.Text(text)) => openresponses.Input.text(text),
+            .Some(.Parts(items)) => openresponses.Input { items: items.clone() },
+        }
+    }
+    fn absent() -> openresponses.Input fails { std.json.Bad } { openresponses.Input {} }
+}
+
+/// A function the model may call. `parameters` is a JSON Schema of its arguments.
+@derive(std.Json, Eq)
+pub struct openresponses.FunctionTool {
+    pub name: str
+    @std.Json(omit_empty) pub description: Option<str> = .None
+    @std.Json(omit_empty) pub parameters: Option<std.json.Value> = .None
+    @std.Json(omit_empty) pub strict: Option<bool> = .None
+}
+
+/// A tool the model may use. A provider's hosted tool, such as web search, is an `Other`.
+@derive(Eq)
+pub enum openresponses.Tool {
+    Function(openresponses.FunctionTool)
+    /// A type this library doesn't know, as sent.
+    Other(std.json.Value)
+}
+
+impl std.Json for openresponses.Tool {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Function(m) => put_tagged(mut out, mut at, "function", m),
+            .Other(raw) => std.Json.to_json(raw, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.Tool fails { std.json.Bad } {
+        std.Json.from_json_at<openresponses.Tool>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.Tool fails { std.json.Bad } {
+        match peek_tag(bytes, at, depth)?.kind ?? "" {
+            "function" => .Function(std.Json.from_json_at<openresponses.FunctionTool>(bytes, mut at, depth)?),
+            _ => .Other(std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?),
+        }
+    }
+    fn absent() -> openresponses.Tool fails { std.json.Bad } { fail missing_object() }
+}
+
+/// A function tool as a response echoes it, with every field present.
+@derive(std.Json)
+priv struct EchoedFunction {
+    name: str
+    description: Option<str>
+    parameters: Option<std.json.Value>
+    strict: Option<bool>
+}
+
+/// A tool in a response.
+@derive(Eq)
+pub struct openresponses.EchoedTool {
+    pub tool: openresponses.Tool
+}
+
+impl std.Json for openresponses.EchoedTool {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x.tool {
+            .Function(f) => put_tagged(mut out, mut at, "function", EchoedFunction { name: f.name.clone(), description: f.description.clone(), parameters: f.parameters.clone(), strict: f.strict }),
+            .Other(raw) => std.Json.to_json(raw, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.EchoedTool fails { std.json.Bad } { std.Json.from_json_at<openresponses.EchoedTool>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.EchoedTool fails { std.json.Bad } {
+        openresponses.EchoedTool { tool: std.Json.from_json_at<openresponses.Tool>(bytes, mut at, depth)? }
+    }
+    fn absent() -> openresponses.EchoedTool fails { std.json.Bad } { fail missing_object() }
+}
+
+/// Whether the model uses tools.
+@derive(std.Json, Eq, Show, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum openresponses.ToolMode {
+    None
+    Auto
+    Required
+}
+
+/// A function, by name.
+@derive(std.Json, Eq)
+pub struct openresponses.FunctionName {
+    pub name: str
+}
+
+/// The tools the model may use, of those the request lists.
+@derive(std.Json, Eq)
+pub struct openresponses.AllowedTools {
+    pub tools: Vec<openresponses.AllowedTool>
+    pub mode: openresponses.ToolMode = .Auto
+}
+
+/// One of the allowed tools.
+@derive(Eq)
+pub enum openresponses.AllowedTool {
+    Function(openresponses.FunctionName)
+    /// A type this library doesn't know, as sent.
+    Other(std.json.Value)
+}
+
+impl std.Json for openresponses.AllowedTool {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Function(m) => put_tagged(mut out, mut at, "function", m),
+            .Other(raw) => std.Json.to_json(raw, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.AllowedTool fails { std.json.Bad } {
+        std.Json.from_json_at<openresponses.AllowedTool>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.AllowedTool fails { std.json.Bad } {
+        match peek_tag(bytes, at, depth)?.kind ?? "" {
+            "function" => .Function(std.Json.from_json_at<openresponses.FunctionName>(bytes, mut at, depth)?),
+            _ => .Other(std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?),
+        }
+    }
+    fn absent() -> openresponses.AllowedTool fails { std.json.Bad } { fail missing_object() }
+}
+
+/// Which tools the model may or must use.
+@derive(Eq)
+pub enum openresponses.ToolChoice {
+    /// None, any, or at least one of the request's tools.
+    Mode(openresponses.ToolMode)
+    Function(openresponses.FunctionName)
+    Allowed(openresponses.AllowedTools)
+    /// A type this library doesn't know, as sent.
+    Other(std.json.Value)
+}
+
+impl std.Json for openresponses.ToolChoice {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Mode(m) => std.Json.to_json(m, mut out, mut at),
+            .Function(m) => put_tagged(mut out, mut at, "function", m),
+            .Allowed(m) => put_tagged(mut out, mut at, "allowed_tools", m),
+            .Other(raw) => std.Json.to_json(raw, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.ToolChoice fails { std.json.Bad } {
+        std.Json.from_json_at<openresponses.ToolChoice>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.ToolChoice fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len() && bytes[start] == '"' { return .Mode(std.Json.from_json_at<openresponses.ToolMode>(bytes, mut at, depth)?) }
+        match peek_tag(bytes, at, depth)?.kind ?? "" {
+            "function" => .Function(std.Json.from_json_at<openresponses.FunctionName>(bytes, mut at, depth)?),
+            "allowed_tools" => .Allowed(std.Json.from_json_at<openresponses.AllowedTools>(bytes, mut at, depth)?),
+            _ => .Other(std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?),
+        }
+    }
+    fn absent() -> openresponses.ToolChoice fails { std.json.Bad } { fail missing_object() }
+}
+
+/// A JSON Schema the model's text must fit.
+@derive(std.Json, Eq)
+pub struct openresponses.JsonSchema {
+    pub name: str
+    @std.Json(omit_empty) pub description: Option<str> = .None
+    pub schema: Option<std.json.Value> = .None
+    @std.Json(omit_empty) pub strict: Option<bool> = .None
+}
+
+/// The format of the model's text.
+@derive(Eq)
+pub enum openresponses.TextFormat {
+    Text
+    /// Any JSON object.
+    JsonObject
+    JsonSchema(openresponses.JsonSchema)
+    /// A type this library doesn't know, as sent.
+    Other(std.json.Value)
+}
+
+impl std.Json for openresponses.TextFormat {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Text => std.json.put(mut out, mut at, "{\"type\":\"text\"}"),
+            .JsonObject => std.json.put(mut out, mut at, "{\"type\":\"json_object\"}"),
+            .JsonSchema(s) => put_tagged(mut out, mut at, "json_schema", s),
+            .Other(raw) => std.Json.to_json(raw, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.TextFormat fails { std.json.Bad } { std.Json.from_json_at<openresponses.TextFormat>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.TextFormat fails { std.json.Bad } {
+        let kind = peek_tag(bytes, at, depth)?.kind ?? ""
+        if kind == "json_schema" { return .JsonSchema(std.Json.from_json_at<openresponses.JsonSchema>(bytes, mut at, depth)?) }
+        let raw = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        match kind {
+            "text" => .Text,
+            "json_object" => .JsonObject,
+            _ => .Other(raw),
+        }
+    }
+    fn absent() -> openresponses.TextFormat fails { std.json.Bad } { .Text }
+}
+
+/// How the model writes its text.
+@derive(std.Json, Eq)
+pub struct openresponses.TextConfig {
+    pub format: openresponses.TextFormat = .Text
+    @std.Json(omit_empty) pub verbosity: Option<openresponses.Verbosity> = .None
+}
+
+/// How the model reasons.
+@derive(std.Json, Eq)
+pub struct openresponses.ReasoningConfig {
+    pub effort: Option<openresponses.ReasoningEffort> = .None
+    pub summary: Option<openresponses.ReasoningSummary> = .None
+}
+
+/// A request for a response. A field left `.None` is the server's to choose.
+@derive(std.Json, Eq)
+pub struct openresponses.Request {
+    /// The model. A server may take it from `previous_response_id` when it's left out.
+    @std.Json(omit_empty) pub model: Option<str> = .None
+    pub input: openresponses.Input = openresponses.Input {}
+    /// The response this one goes on from.
+    @std.Json(omit_empty) pub previous_response_id: Option<str> = .None
+    @std.Json(omit_empty) pub instructions: Option<str> = .None
+    @std.Json(omit_empty) pub include: Option<Vec<openresponses.Include>> = .None
+    @std.Json(omit_empty) pub tools: Option<Vec<openresponses.Tool>> = .None
+    @std.Json(omit_empty) pub tool_choice: Option<openresponses.ToolChoice> = .None
+    @std.Json(omit_empty) pub parallel_tool_calls: Option<bool> = .None
+    @std.Json(omit_empty) pub max_tool_calls: Option<u64> = .None
+    @std.Json(omit_empty) pub max_output_tokens: Option<u64> = .None
+    @std.Json(omit_empty) pub text: Option<openresponses.TextConfig> = .None
+    @std.Json(omit_empty) pub reasoning: Option<openresponses.ReasoningConfig> = .None
+    @std.Json(omit_empty) pub temperature: Option<f64> = .None
+    @std.Json(omit_empty) pub top_p: Option<f64> = .None
+    @std.Json(omit_empty) pub presence_penalty: Option<f64> = .None
+    @std.Json(omit_empty) pub frequency_penalty: Option<f64> = .None
+    @std.Json(omit_empty) pub top_logprobs: Option<u64> = .None
+    @std.Json(omit_empty) pub truncation: Option<openresponses.Truncation> = .None
+    /// Whether the server keeps the response, so that a later request can go on from it. Left out, it's up to the server: OpenAI's and Amazon Bedrock's keep it.
+    @std.Json(omit_empty) pub store: Option<bool> = .None
+    /// Whether the server answers before it's done.
+    @std.Json(omit_empty) pub background: Option<bool> = .None
+    @std.Json(omit_empty) pub service_tier: Option<openresponses.ServiceTier> = .None
+    @std.Json(omit_empty) pub metadata: Option<Map<str, str>> = .None
+    @std.Json(omit_empty) pub safety_identifier: Option<str> = .None
+    @std.Json(omit_empty) pub prompt_cache_key: Option<str> = .None
+}
+
+/// A request to `model` with one user message.
+pub fn openresponses.Request.new(model: str, text: str) -> openresponses.Request {
+    openresponses.Request { model: .Some(model.clone()), input: openresponses.Input.text(text) }
+}
+
+/// A request to compact a conversation.
+@derive(std.Json, Eq)
+pub struct openresponses.CompactRequest {
+    pub model: str
+    pub input: openresponses.Input = openresponses.Input {}
+    @std.Json(omit_empty) pub previous_response_id: Option<str> = .None
+    @std.Json(omit_empty) pub instructions: Option<str> = .None
+    @std.Json(omit_empty) pub prompt_cache_key: Option<str> = .None
+}
+
+/// What the input tokens were.
+@derive(std.Json, Eq, Copy)
+pub struct openresponses.InputTokensDetails {
+    pub cached_tokens: u64 = 0
+}
+
+/// What the output tokens were.
+@derive(std.Json, Eq, Copy)
+pub struct openresponses.OutputTokensDetails {
+    pub reasoning_tokens: u64 = 0
+}
+
+/// The tokens a response took.
+@derive(std.Json, Eq, Copy)
+pub struct openresponses.Usage {
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub total_tokens: u64
+    pub input_tokens_details: openresponses.InputTokensDetails = openresponses.InputTokensDetails {}
+    pub output_tokens_details: openresponses.OutputTokensDetails = openresponses.OutputTokensDetails {}
+}
+
+/// Why a response is incomplete.
+@derive(std.Json, Eq)
+pub struct openresponses.IncompleteDetails {
+    pub reason: str
+}
+
+/// Why a response failed.
+@derive(std.Json, Eq)
+pub struct openresponses.ResponseError {
+    pub code: str
+    pub message: str
+}
+
+/// A response. The fields from `previous_response_id` on repeat the request's, or what the server chose; one the server left out is `.None`.
+@derive(std.Json, Eq)
+pub struct openresponses.Response {
+    pub id: str
+    pub object: openresponses.ResponseObject = .Response
+    /// Seconds since 1970.
+    pub created_at: u64 = 0
+    pub completed_at: Option<u64> = .None
+    pub status: openresponses.ResponseStatus
+    pub incomplete_details: Option<openresponses.IncompleteDetails> = .None
+    pub model: str
+    pub output: Vec<openresponses.Item>
+    pub error: Option<openresponses.ResponseError> = .None
+    pub usage: Option<openresponses.Usage> = .None
+    pub previous_response_id: Option<str> = .None
+    pub instructions: Option<str> = .None
+    pub tools: Option<Vec<openresponses.EchoedTool>> = .None
+    pub tool_choice: Option<openresponses.ToolChoice> = .None
+    pub parallel_tool_calls: Option<bool> = .None
+    pub max_tool_calls: Option<u64> = .None
+    pub max_output_tokens: Option<u64> = .None
+    pub text: Option<openresponses.TextConfig> = .None
+    pub reasoning: Option<openresponses.ReasoningConfig> = .None
+    pub temperature: Option<f64> = .None
+    pub top_p: Option<f64> = .None
+    pub presence_penalty: Option<f64> = .None
+    pub frequency_penalty: Option<f64> = .None
+    pub top_logprobs: Option<u64> = .None
+    pub truncation: Option<openresponses.Truncation> = .None
+    pub store: Option<bool> = .None
+    pub background: Option<bool> = .None
+    pub service_tier: Option<openresponses.ServiceTier> = .None
+    pub metadata: Option<Map<str, str>> = .None
+    pub safety_identifier: Option<str> = .None
+    pub prompt_cache_key: Option<str> = .None
+}
+
+/// The `object` of a response.
+@derive(std.Json, Eq, Copy)
+pub enum openresponses.ResponseObject {
+    @std.Json(rename: "response") Response
+}
+
+/// The `object` of a compaction.
+@derive(std.Json, Eq, Copy)
+pub enum openresponses.CompactionObject {
+    @std.Json(rename: "response.compaction") Compaction
+}
+
+/// A compacted conversation: `output` is the next request's input, before what's new.
+@derive(std.Json, Eq)
+pub struct openresponses.CompactedResponse {
+    pub id: str
+    pub object: openresponses.CompactionObject = .Compaction
+    pub output: Vec<openresponses.Item>
+    pub created_at: u64
+    pub usage: openresponses.Usage
+}
+
+/// The text of the response's messages, joined.
+pub fn openresponses.Response.text_output(r: openresponses.Response) -> str {
+    let out = ""
+    for item in r.output {
+        if item is .Message(m) {
+            for p in m.content {
+                if p is .OutputText(t) { out.push(t.text) }
+            }
+        }
+    }
+    out
+}
+
+/// The function calls in the response, in order.
+pub fn openresponses.Response.function_calls(r: openresponses.Response) -> Vec<openresponses.FunctionCall> {
+    let out: Vec<openresponses.FunctionCall> = []
+    for item in r.output {
+        if item is .FunctionCall(c) { out.push(c.clone()) }
+    }
+    out
+}
+
+/// The response's output as input for the next request.
+pub fn openresponses.Response.to_input(r: openresponses.Response) -> Vec<openresponses.InputItem> { [item.to_input() for item in r.output] }

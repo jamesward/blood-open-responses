@@ -1,0 +1,204 @@
+/// One turn, whatever it came over: checking the request, loading the conversation it goes on
+/// from, running the `Responder`, and keeping the result.
+namespace openresponses
+
+/// What a `WebSocket` remembers: its last response's conversation, which `store: false` keeps
+/// nowhere else.
+priv struct LastTurn {
+    id: str
+    conversation: openresponses.Conversation
+}
+
+/// The conversation of `id`, if `owner` has one: the connection's own, or a stored one.
+priv fn load_conversation(id: str, owner: str, last: Option<LastTurn>) -> openresponses.Conversation needs { openresponses.Store } fails { openresponses.ApiError } {
+    if last is .Some(l) && l.id == id { return l.conversation.clone() }
+    let found = openresponses.Store.load(id)?
+    if found is .Some(c) && c.owner == owner { return c.clone() }
+    fail openresponses.ApiError.previous_response_not_found(id)
+}
+
+/// Checks `req` and loads what it goes on from.
+priv fn prepare(req: openresponses.Request, owner: str, last: Option<LastTurn>) -> openresponses.Turn needs { openresponses.Store } fails { openresponses.ApiError } {
+    if (req.background ?? false) { fail openresponses.ApiError.invalid("this server doesn't run responses in the background", .Some("background")) }
+    let earlier = match req.previous_response_id {
+        .Some(id) => Option<openresponses.Conversation>.Some(load_conversation(id, owner, last)?),
+        .None => Option<openresponses.Conversation>.None,
+    }
+    let known = match earlier {
+        .Some(c) => Option<str>.Some(c.model.clone()),
+        .None => Option<str>.None,
+    }
+    let model = req.model.clone() ?? known ?? ""
+    if model.is_empty() { fail openresponses.ApiError.invalid("model is required", .Some("model")) }
+    let input = whole_input(earlier, req.input)?
+    if input.is_empty() { fail openresponses.ApiError.invalid("input is required", .Some("input")) }
+    openresponses.Turn { model, input, request: req.clone() }
+}
+
+/// The conversation `earlier` with `new` after it, references replaced by the items.
+priv fn whole_input(earlier: Option<openresponses.Conversation>, new: openresponses.Input) -> Vec<openresponses.InputItem> fails { openresponses.ApiError } {
+    let items = match earlier {
+        .Some(c) => c.items.clone(),
+        .None => Vec.new<openresponses.InputItem>(),
+    }
+    for item in new.items {
+        if item is .Reference(r) {
+            let at = items.find_index({ i => i.id() == .Some(r.id.clone()) })
+            let .Some(i) = at else { fail openresponses.ApiError.not_found("Item with id '${r.id}' not found in the conversation.", .Some("input")) }
+            items.push(items[i].clone())
+        } else {
+            items.push(item.clone())
+        }
+    }
+    check_outputs(items)?
+    items
+}
+
+/// Every function's answer must be to a call. The calls may be hidden in a compacted
+/// conversation, so with one there's nothing to check.
+priv fn check_outputs(items: Vec<openresponses.InputItem>) fails { openresponses.ApiError } {
+    let calls: Set<str> = Set.new()
+    for item in items {
+        match item {
+            .Compaction(_) => return,
+            .FunctionCall(c) => { let _ = calls.insert(c.call_id.clone()) },
+            .FunctionOutput(o) => if !calls.contains(o.call_id) {
+                fail openresponses.ApiError.invalid("No function call found for function_call_output with call_id '${o.call_id}'.", .Some("input"))
+            },
+            _ => (),
+        }
+    }
+}
+
+/// `prefix` and 128 random bits.
+priv fn new_id(prefix: str) -> str needs { std.sys.Random } fails { openresponses.ApiError } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail openresponses.ApiError.server("no randomness") }
+    "${prefix}_${std.enc.hex_str_in(bytes.view_of(), .Lower)}"
+}
+
+priv fn unix_seconds() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000_000).to_u64() }
+
+/// The response to `turn` before anything has been written: what the request asked for, and the
+/// protocol's defaults for the rest.
+priv fn new_response(turn: openresponses.Turn) -> openresponses.Response needs { std.sys.Clock, std.sys.Random } fails { openresponses.ApiError } {
+    let r = turn.request
+    let tools = [openresponses.EchoedTool { tool: t.clone() } for t in r.tools ?? []]
+    let text = r.text.clone() ?? openresponses.TextConfig {}
+    text.format = echoed_format(text.format)
+    openresponses.Response {
+        id: new_id("resp")?,
+        created_at: unix_seconds(),
+        status: .InProgress,
+        model: turn.model.clone(),
+        output: [],
+        previous_response_id: r.previous_response_id.clone(),
+        instructions: r.instructions.clone(),
+        tools: .Some(tools),
+        tool_choice: .Some(r.tool_choice.clone() ?? .Mode(.Auto)),
+        parallel_tool_calls: .Some(r.parallel_tool_calls ?? true),
+        max_tool_calls: r.max_tool_calls,
+        max_output_tokens: r.max_output_tokens,
+        text: .Some(text),
+        reasoning: .Some(r.reasoning.clone() ?? openresponses.ReasoningConfig {}),
+        temperature: .Some(r.temperature ?? 1.0),
+        top_p: .Some(r.top_p ?? 1.0),
+        presence_penalty: .Some(r.presence_penalty ?? 0.0),
+        frequency_penalty: .Some(r.frequency_penalty ?? 0.0),
+        top_logprobs: .Some(r.top_logprobs ?? 0),
+        truncation: .Some(r.truncation.clone() ?? .Disabled),
+        store: .Some(r.store ?? true),
+        background: .Some(false),
+        service_tier: .Some(r.service_tier.clone() ?? .Default),
+        metadata: .Some(r.metadata.clone() ?? Map.new()),
+        safety_identifier: r.safety_identifier.clone(),
+        prompt_cache_key: r.prompt_cache_key.clone(),
+    }
+}
+
+/// `f` as a response shows it, where a schema's description and strictness can't be null.
+priv fn echoed_format(f: openresponses.TextFormat) -> openresponses.TextFormat {
+    match f {
+        .JsonSchema(s) => .JsonSchema(openresponses.JsonSchema {
+            name: s.name.clone(), description: .Some(s.description.clone() ?? ""), schema: s.schema.clone(), strict: .Some(s.strict ?? false),
+        }),
+        _ => f.clone(),
+    }
+}
+
+/// How a turn ended.
+priv enum Ended {
+    /// With this response, `failed` ones included.
+    Response { response: openresponses.Response, last: Option<LastTurn>, error: Option<openresponses.ApiError> }
+    /// The client went away.
+    Gone
+}
+
+/// Runs `turn` for `owner`, sending its events to `output`. When the responder fails, an event
+/// stream gets the error's event before `response.failed`.
+priv fn run_turn(turn: openresponses.Turn, owner: str, move response: openresponses.Response, move output: Output) -> Ended needs { openresponses.Responder, openresponses.Store, std.sys.Clock } {
+    let error_event = output is .Stream { format: .Sse, .. }
+    let w = new_writer(move response, move output)
+    let result = try write_response(turn, owner, mut w, error_event)
+    let openresponses.ResponseWriter { output: out, .. } = move w
+    match move out {
+        .Discard => (),
+        .Stream { boxes, .. } => std.sync.Shared.release_mutex(move boxes),
+    }
+    match move result {
+        .Ok(ended) => ended,
+        .Err(_) => .Gone,
+    }
+}
+
+priv enum Written {
+    Done((openresponses.Response, Option<LastTurn>))
+    Failed(openresponses.ApiError)
+}
+
+priv fn write_response(turn: openresponses.Turn, owner: str, mut w: openresponses.ResponseWriter, error_event: bool) -> Ended needs { openresponses.Responder, openresponses.Store, std.sys.Clock } fails { openresponses.Disconnected } {
+    let written = try { Written.Done(write_output(turn, owner, mut w)?) } catch {
+        openresponses.Disconnected {} => fail openresponses.Disconnected {},
+        openresponses.ApiError { status, error } => Written.Failed(openresponses.ApiError { status, error }),
+    }
+    match written {
+        .Done((response, last)) => .Response { response: response.clone(), last: last.clone(), error: .None },
+        .Failed(e) => {
+            let response = finished(w, .Failed)
+            let kind = e.error.kind.clone() ?? openresponses.ErrorType.Server
+            response.error = .Some(openresponses.ResponseError { code: e.error.code.clone() ?? kind.code(), message: e.error.message.clone() })
+            if error_event {
+                send(mut w, .Error(openresponses.ErrorEvent { error: openresponses.ErrorBody { kind: .Some(kind), ..e.error.clone() } }))?
+            }
+            send(mut w, .Failed(openresponses.ResponseEvent { response: response.clone() }))?
+            .Response { response, last: .None, error: .Some(e.clone()) }
+        },
+    }
+}
+
+priv fn write_output(turn: openresponses.Turn, owner: str, mut w: openresponses.ResponseWriter) -> (openresponses.Response, Option<LastTurn>) needs { openresponses.Responder, openresponses.Store, std.sys.Clock } fails { openresponses.ApiError, openresponses.Disconnected } {
+    let start = snapshot(w)
+    send(mut w, .Created(openresponses.ResponseEvent { response: start.clone() }))?
+    send(mut w, .InProgress(openresponses.ResponseEvent { response: start }))?
+    let finish = openresponses.Responder.respond(turn, mut w)?
+    close_item(mut w)?
+    let response = finished(w, if finish is .Completed { .. } { .Completed } else { .Incomplete })
+    match finish {
+        .Completed { usage } => {
+            response.completed_at = .Some(unix_seconds())
+            response.usage = usage
+        },
+        .Incomplete { reason, usage } => {
+            response.incomplete_details = .Some(openresponses.IncompleteDetails { reason: reason.clone() })
+            response.usage = usage
+        },
+    }
+    let items = turn.input.clone()
+    items.append_move(response.to_input())
+    let conversation = openresponses.Conversation { owner: owner.clone(), model: turn.model.clone(), items }
+    // Before the client hears of the end: its next request may come at once.
+    if turn.request.store ?? true { openresponses.Store.save(response.id, conversation)? }
+    let event = openresponses.ResponseEvent { response: response.clone() }
+    send(mut w, if finish is .Completed { .. } { .Completed(event) } else { .Incomplete(event) })?
+    let last = LastTurn { id: response.id.clone(), conversation }
+    (response, .Some(last))
+}

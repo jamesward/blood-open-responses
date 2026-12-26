@@ -1,0 +1,285 @@
+/// The server and the client against each other, over real connections.
+namespace openresponses.server_tests
+
+/// What `Stubborn` has seen.
+priv shareable service Seen {
+    fn note_gone();
+    fn gone() -> bool;
+}
+
+priv layer Seen.Memory: Seen {
+    let flag: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    fn note_gone() { std.sync.Shared.with_mutex(flag) { mut f => f = true } }
+    fn gone() -> bool { std.sync.Shared.with_mutex(flag) { mut f => f } }
+}
+
+/// The canned model, except when told to misbehave.
+priv layer Stubborn: openresponses.Responder needs { openresponses.Responder, Seen, std.sys.Clock } {
+    fn respond(turn: openresponses.Turn, mut w: openresponses.ResponseWriter) -> openresponses.Finish fails { openresponses.ApiError, openresponses.Disconnected } {
+        let said = std.json.encode(turn.request.input)
+        if said.contains("call secret") {
+            let _ = w.function_call("secret", "{}")?
+        }
+        if said.contains("count items") {
+            w.text("${turn.input.len()} items")?
+            return .Completed { usage: .None }
+        }
+        if said.contains("talk forever") {
+            for _ in 0..2_000 {
+                w.text("and ") catch {
+                    openresponses.Disconnected {} => {
+                        Seen.note_gone()
+                        fail openresponses.Disconnected {}
+                    },
+                    openresponses.ApiError { status, error } => fail openresponses.ApiError { status, error },
+                }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+        }
+        openresponses.Responder.respond(turn, mut w)?
+    }
+    ..
+}
+
+/// Serves the misbehaving model to Ann, whose key is "ann-key", and Bob, whose is "bob-key".
+priv fn serve_stubborn(listener: std.os.Fd) needs { Seen, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let keys: Vec<(str, openresponses.Secret)> = [("ann", openresponses.Secret.new("ann-key")), ("bob", openresponses.Secret.new("bob-key"))]
+    provide { openresponses.conformance.Canned, Stubborn, openresponses.Store.Memory(100), openresponses.Access.Keys(keys) } {
+        let _ = (try openresponses.serve(openresponses.ServeConfig { socket_ms: 300, streams: 4 }, listener)).ok()
+    }
+}
+
+/// Ann, on the server at `port`.
+priv fn ann_at(port: u16) -> openresponses.Client {
+    openresponses.Client { base_url: "http://127.0.0.1:${port}/v1", api_key: .Some(openresponses.Secret.new("ann-key")) }
+}
+
+/// Why `r` was refused: status and code, or type without one.
+priv fn refusal<T>(r: Result<T, openresponses.ClientError>) -> str {
+    match r {
+        .Ok(_) => "accepted",
+        .Err(.Refused { error, .. }) => "${error.status} ${error.error.code.clone() ?? "-"}",
+        .Err(e) => "${e}",
+    }
+}
+
+priv fn ask(text: str) -> openresponses.Request { openresponses.Request.new("m", text) }
+
+test "a response, and the next one from it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, Seen.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_stubborn(listener) }
+            defer std.tasks.Task.cancel(move server)
+            let ann = ann_at(port)
+            let first = ann.create(ask("hello there"))?
+            assert first.status == openresponses.ResponseStatus.Completed
+            assert first.text_output() == "You said: hello there "
+            assert first.usage.is_some()
+            let second = ann.create(openresponses.Request { previous_response_id: .Some(first.id.clone()), ..ask("count items") })?
+            assert second.text_output() == "3 items"
+            assert second.previous_response_id == .Some(first.id.clone())
+            // Conversations belong to whoever had them.
+            let bob = openresponses.Client { api_key: .Some(openresponses.Secret.new("bob-key")), ..ann.clone() }
+            assert refusal(try bob.create(openresponses.Request { previous_response_id: .Some(first.id.clone()), ..ask("hi") })) == "400 previous_response_not_found"
+            // And aren't kept when they shouldn't be.
+            let unkept = ann.create(openresponses.Request { store: .Some(false), ..ask("hi") })?
+            assert refusal(try ann.create(openresponses.Request { previous_response_id: .Some(unkept.id.clone()), ..ask("hi") })) == "400 previous_response_not_found"
+        }
+    }
+}
+
+test "requests that can't be answered are refused" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, Seen.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_stubborn(listener) }
+            defer std.tasks.Task.cancel(move server)
+            let ann = ann_at(port)
+            let stranger = openresponses.Client { api_key: .None, ..ann.clone() }
+            assert refusal(try stranger.create(ask("hi"))) == "401 invalid_api_key"
+            let page = openresponses.Client { headers: [("Origin", "https://evil.example")], ..ann.clone() }
+            assert refusal(try page.create(ask("hi"))) == "403 -"
+            assert refusal(try ann.create(openresponses.Request { background: .Some(true), ..ask("hi") })) == "400 -"
+            assert refusal(try ann.create(openresponses.Request { model: .None, ..ask("hi") })) == "400 -"
+            assert refusal(try ann.create(openresponses.Request { input: openresponses.Input { items: [] }, ..ask("hi") })) == "400 -"
+            let orphan = openresponses.Input { items: [openresponses.InputItem.function_output("call_none", "x")] }
+            assert refusal(try ann.create(openresponses.Request { input: orphan, ..ask("hi") })) == "400 -"
+            let missing = openresponses.Input { items: [openresponses.InputItem.Reference(openresponses.Reference { id: "msg_none" })] }
+            assert refusal(try ann.create(openresponses.Request { input: missing, ..ask("hi") })) == "404 -"
+            assert refusal(try ann.create(ask("fail"))) == "500 -"
+        }
+    }
+}
+
+test "a model is held to tool_choice" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, Seen.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_stubborn(listener) }
+            defer std.tasks.Task.cancel(move server)
+            let ann = ann_at(port)
+            assert ann.create(ask("call secret"))?.function_calls().len() == 1
+            assert refusal(try ann.create(openresponses.Request { tool_choice: .Some(.Mode(.None)), ..ask("call secret") })) == "500 -"
+            let others = openresponses.AllowedTools { tools: [openresponses.AllowedTool.Function(openresponses.FunctionName { name: "open" })], mode: .Auto }
+            assert refusal(try ann.create(openresponses.Request { tool_choice: .Some(.Allowed(others)), ..ask("call secret") })) == "500 -"
+        }
+    }
+}
+
+/// Every event of the response to `req`, by name.
+priv fn names_of(c: openresponses.Client, req: openresponses.Request) -> Vec<str> needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    let s = c.stream(req)?
+    defer openresponses.ResponseStream.close(move s)
+    let names: Vec<str> = []
+    while s.next()? is .Some(e) {
+        // Numbered in order, from 0.
+        let v = std.json.encode(e)
+        assert v.contains("\"sequence_number\":${names.len()},") || v.contains("\"sequence_number\":${names.len()}}")
+        if names.is_empty() || names[names.len() - 1] != e.name() || !e.name().ends_with(".delta") { names.push(e.name().clone()) } else { names.push("+") }
+    }
+    [n.clone() for n in names if n != "+"]
+}
+
+test "the events of a stream, in order" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, Seen.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_stubborn(listener) }
+            defer std.tasks.Task.cancel(move server)
+            let ann = ann_at(port)
+            assert names_of(ann, openresponses.Request { reasoning: .Some(openresponses.ReasoningConfig {}), ..ask("hello") })? == [
+                "response.created", "response.in_progress",
+                "response.output_item.added", "response.content_part.added", "response.reasoning.delta", "response.reasoning.done", "response.content_part.done", "response.output_item.done",
+                "response.output_item.added", "response.content_part.added", "response.output_text.delta", "response.output_text.done", "response.content_part.done", "response.output_item.done",
+                "response.completed",
+            ]
+            let stopped = names_of(ann, ask("stop"))?
+            assert stopped[stopped.len() - 1] == "response.incomplete"
+            assert names_of(ann, ask("fail"))? == ["response.created", "response.in_progress", "error", "response.failed"]
+            assert refusal(try names_of(ann, openresponses.Request { background: .Some(true), ..ask("hi") })) == "400 -"
+        }
+    }
+}
+
+priv fn read_some(mut s: openresponses.ResponseStream) needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    for _ in 0..6 { let _ = s.next()? }
+}
+
+test "a model stops when its client goes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, Seen.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_stubborn(listener) }
+            defer std.tasks.Task.cancel(move server)
+            let ann = ann_at(port)
+            let s = ann.stream(ask("talk forever"))?
+            read_some(mut s) catch {
+                e => {
+                    openresponses.ResponseStream.close(move s)
+                    fail e
+                },
+            }
+            openresponses.ResponseStream.close(move s)
+            let waited: u64 = 0
+            while !Seen.gone() && waited < 500 {
+                std.sys.Clock.sleep(std.time.millis(10))
+                waited += 1
+            }
+            assert Seen.gone()
+        }
+    }
+}
+
+/// Sends `request` to `port` as it is, and answers the first line that comes back.
+priv fn status_line(port: u16, request: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(request).view_of())?
+    let got = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut got, 4_096)?
+    std.text.from_utf8_lossy(got.view_of()).split("\r\n")[0].clone()
+}
+
+test "what isn't Open Responses over HTTP" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, Seen.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_stubborn(listener) }
+            defer std.tasks.Task.cancel(move server)
+            let auth = "Host: x\r\nConnection: close\r\nAuthorization: Bearer ann-key\r\n"
+            assert status_line(port, "GET /v1/responses HTTP/1.1\r\n${auth}\r\n")?.starts_with("HTTP/1.1 426")
+            assert status_line(port, "GET /nothing HTTP/1.1\r\n${auth}\r\n")?.starts_with("HTTP/1.1 404")
+            assert status_line(port, "DELETE /v1/responses HTTP/1.1\r\n${auth}\r\n")?.starts_with("HTTP/1.1 405")
+            assert status_line(port, "POST /v1/responses HTTP/1.1\r\n${auth}Content-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}")?.starts_with("HTTP/1.1 415")
+            assert status_line(port, "POST /v1/responses HTTP/1.1\r\n${auth}Content-Type: application/json\r\nContent-Length: 1\r\n\r\n{")?.starts_with("HTTP/1.1 400")
+        }
+    }
+}
+
+priv fn soon() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + 5_000_000_000 }
+
+/// The next text message on `c`, or how it closed.
+priv fn next_text(mut c: http.WsConn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    loop {
+        match c.next_event(soon())? {
+            .Some(.Message(.Text(t))) => return t.clone(),
+            .Some(.Closed(_)) | .None => return "closed",
+            .Some(_) => (),
+        }
+    }
+}
+
+test "a WebSocket answers in order, refuses what it can't read, and closes at its time limit" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, Seen.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_stubborn(listener) }
+            defer std.tasks.Task.cancel(move server)
+            let c = http.WsConn.connect("ws://127.0.0.1:${port}/v1/responses", [("Authorization", "Bearer ann-key")], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
+            defer http.WsConn.abort(move c)
+            c.send_text("{\"type\":\"session.update\"}", soon())?
+            c.send_text(r#"{"type":"response.create","model":"m","input":"one"}"#, soon())?
+            c.send_text(r#"{"type":"response.create","model":"m","input":"two"}"#, soon())?
+            let refused = next_text(mut c)?
+            assert refused.contains("\"type\":\"error\"") && refused.contains("\"status\":400")
+            let ends: Vec<str> = []
+            while ends.len() < 2 {
+                let t = next_text(mut c)?
+                assert t != "closed"
+                if t.contains("\"type\":\"response.completed\"") { ends.push(t) }
+            }
+            assert ends[0].contains("You said: one") && ends[1].contains("You said: two")
+            assert next_text(mut c)?.contains("websocket_connection_limit_reached")
+            assert next_text(mut c)? == "closed"
+        }
+    }
+}
+
+test "a WebSocket needs a key too" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, Seen.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_stubborn(listener) }
+            defer std.tasks.Task.cancel(move server)
+            let r = status_line(port, "GET /v1/responses HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")?
+            assert r.starts_with("HTTP/1.1 401")
+        }
+    }
+}

@@ -1,0 +1,179 @@
+/// The client against servers that don't keep to the protocol, or refuse; Mantle's addresses; and
+/// the function loop.
+namespace openresponses.client_tests
+
+/// Answers one connection on `listener` with `answer`, and says what was asked.
+priv fn answer_once(listener: std.os.Fd, answer: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv_upto(fd, mut got, 65_536)? == 0 { break }
+        let text = std.text.from_utf8_lossy(got.view_of())
+        // Every request here is a JSON object, whole when it closes, or has no body.
+        if text.ends_with("}") || (text.starts_with("GET ") && text.ends_with("\r\n\r\n")) { break }
+    }
+    std.sys.Net.send(fd, std.bytes.of_str(answer).view_of())?
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+priv fn reply(status: str, kind: str, body: str) -> str {
+    "HTTP/1.1 ${status}\r\nContent-Type: ${kind}\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+}
+
+/// What a request to a server that says `answer` comes to, and the request as it was sent.
+priv fn create_against(answer: str) -> (Result<openresponses.Response, openresponses.ClientError>, str) needs { openresponses.ClientIo, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = openresponses.listen_local(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let config = openresponses.MantleConfig { api_key: openresponses.Secret.new("k-123"), endpoint: .Some("http://127.0.0.1:${std.sys.Net.local_port(listener)?}") }
+    scope {
+        let server = fork { (try answer_once(listener, answer)).ok() ?? "" }
+        let r = try config.client().create(openresponses.Request.new("openai.gpt-oss-120b", "hi"))
+        (r, std.tasks.Task.join_ok(move server))
+    }
+}
+
+/// Reads a whole stream from a server that says `answer`.
+priv fn stream_against(answer: str) -> Result<Vec<str>, openresponses.ClientError> needs { openresponses.ClientIo, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = openresponses.listen_local(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = openresponses.Client { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1" }
+    scope {
+        let server = fork { let _ = (try answer_once(listener, answer)).ok() }
+        let r = try event_names(client)
+        std.tasks.Task.join_ok(move server)
+        r
+    }
+}
+
+priv fn event_names(c: openresponses.Client) -> Vec<str> needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    let s = c.stream(openresponses.Request.new("m", "hi"))?
+    defer openresponses.ResponseStream.close(move s)
+    let names: Vec<str> = []
+    while s.next()? is .Some(e) { names.push(e.name().clone()) }
+    names
+}
+
+const DONE: str = r#"{"type":"response.completed","sequence_number":0,"response":{"id":"r","object":"response","status":"completed","model":"m","output":[]}}"#
+
+test "Mantle gets the model, the key and the path it expects" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let (r, asked) = create_against(reply("200 OK", "application/json", r#"{"id":"resp_1","object":"response","status":"completed","model":"openai.gpt-oss-120b","output":[]}"#))?
+        assert r?.id == "resp_1"
+        assert asked.starts_with("POST /v1/responses HTTP/1.1\r\n")
+        assert asked.lower().contains("authorization: bearer k-123\r\n")
+        assert asked.contains("\"model\":\"openai.gpt-oss-120b\"")
+    }
+}
+
+test "refusals keep the server's error, whatever its shape" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let (slow, _) = create_against(reply("429 Too Many Requests", "application/json", r#"{"error":{"type":"too_many_requests","code":"rate_limit","message":"slow down","param":null}}"#))?
+        let .Err(.Refused { kind, error }) = slow else { return assert false }
+        assert kind == openresponses.RefusalKind.Throttled
+        assert error.error.code == .Some("rate_limit") && error.error.message == "slow down"
+        let (plain, _) = create_against(reply("403 Forbidden", "text/html", "<h1>no</h1>"))?
+        let .Err(e) = plain else { return assert false }
+        assert !e.transient()
+        assert e is .Refused { kind: .Forbidden, error: b } && b.error.message == "<h1>no</h1>"
+        // What Mantle says to a wrong key.
+        let (wrong, _) = create_against(reply("401 Unauthorized", "application/json", r#"{"error":{"code":"invalid_api_key","message":"Invalid bearer token","param":null,"type":"permission_denied_error"}}"#))?
+        let .Err(.Refused { kind: unknown, error: said }) = wrong else { return assert false }
+        assert unknown == openresponses.RefusalKind.Unauthenticated && said.error.message == "Invalid bearer token"
+        let (junk, _) = create_against(reply("200 OK", "application/json", "{\"id\":7}"))?
+        assert junk is .Err(.Protocol { .. })
+    }
+}
+
+test "a stream ends with its response, not before" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        let first = "event: acme:trace\ndata: {\"type\":\"acme:trace\",\"sequence_number\":0}\n\n"
+        let whole = stream_against("${head}: hello\n\n${first}data: ${DONE}\n\n")?
+        assert whole? == ["acme:trace", "response.completed"]
+        assert stream_against("${head}${first}")? is .Err(.Protocol { .. })
+        assert stream_against("${head}${first}data: [DONE]\n\n")? is .Err(.Protocol { .. })
+        assert stream_against(reply("200 OK", "application/json", "{}"))? is .Err(.Protocol { .. })
+        assert stream_against(reply("503 Service Unavailable", "text/plain", "later"))? is .Err(.Refused { kind: .Unavailable, .. })
+    }
+}
+
+/// A port that nothing listens on.
+priv fn closed_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = openresponses.listen_local(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+test "nobody there" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let port = closed_port()?
+        let r = try openresponses.Client { base_url: "http://127.0.0.1:${port}/v1" }.create(openresponses.Request.new("m", "hi"))
+        assert r is .Err(.Transport { .. })
+        // An id is not a path.
+        assert (try openresponses.Client { base_url: "http://127.0.0.1:${port}/v1" }.retrieve("../models")) is .Err(.Protocol { .. })
+    }
+}
+
+test "Mantle's addresses" {
+    let key = openresponses.Secret.new("k-123")
+    let config = openresponses.MantleConfig { api_key: key }
+    assert config.client().base_url == "https://bedrock-mantle.us-east-1.api.aws/v1"
+    let closed = openresponses.MantleConfig { api: .OpenAi, aws_region: openresponses.MantleRegion.parse("us-west-2")?, ..config.clone() }
+    assert closed.client().base_url == "https://bedrock-mantle.us-west-2.api.aws/openai/v1"
+    // Neither shows the key.
+    assert !"${closed}${closed.client()}".contains("k-123")
+}
+
+test "Mantle's settings from the environment" {
+    provide { std.sys.Env.Test } {
+        assert (try openresponses.MantleConfig.from_env()) is .Err(.MissingApiKey)
+        assert (try openresponses.mantle_model_from_env()) is .Err(.MissingModel)
+        std.sys.Env.TestControl.set("AWS_BEARER_TOKEN_BEDROCK", "k-123")
+        assert openresponses.MantleConfig.from_env()?.aws_region == openresponses.MantleRegion.us_east_1()
+        std.sys.Env.TestControl.set("AWS_REGION", "eu-west-1")
+        assert openresponses.MantleConfig.from_env()?.client().base_url == "https://bedrock-mantle.eu-west-1.api.aws/v1"
+        std.sys.Env.TestControl.set("AWS_REGION", "mars-north-1")
+        assert (try openresponses.MantleConfig.from_env()) is .Err(.InvalidRegion { .. })
+    }
+}
+
+/// A model that asks for the weather until it has been told twice, or for ever.
+priv layer Curious(ever: bool): openresponses.Api {
+    fn create(req: openresponses.Request) -> openresponses.Response fails { openresponses.ClientError } {
+        let told: Vec<str> = []
+        for i in req.input.items { if i is .FunctionOutput(o) && o.output is .Text(t) { told.push(t.clone()) } }
+        let output: Vec<openresponses.Item> = if told.len() < 2 || ever {
+            [openresponses.Item.FunctionCall(openresponses.FunctionCall { id: "fc_${told.len()}", call_id: "call_${told.len()}", name: "weather", arguments: "{\"n\":${told.len()}}" })]
+        } else {
+            [openresponses.Item.Message(openresponses.Message { id: "msg", content: [openresponses.Part.OutputText(openresponses.OutputText { text: std.text.join(told, "; ") })] })]
+        }
+        openresponses.Response { id: "r", status: .Completed, model: "m", output }
+    }
+    fn compact(_req: openresponses.CompactRequest) -> openresponses.CompactedResponse fails { openresponses.ClientError } {
+        fail openresponses.ClientError.Protocol { detail: "not here" }
+    }
+}
+
+priv layer Weather: openresponses.Functions {
+    fn call(name: str, arguments: str) -> str fails { openresponses.FunctionFailed } {
+        if arguments.contains("0") { fail openresponses.FunctionFailed { message: "try again" } }
+        "${name} is fine"
+    }
+}
+
+test "functions are called until the model has what it needs, failures included" {
+    provide { Curious(false), Weather } {
+        let run = openresponses.run(openresponses.Request.new("m", "weather?"))?
+        assert run.turns == 3
+        assert run.response.text_output() == "Error: try again; weather is fine"
+        assert run.transcript.items.len() == 6
+    }
+    provide { Curious(true), Weather } {
+        let limit = try { openresponses.run(openresponses.Request.new("m", "weather?"), 4)?.turns } catch {
+            openresponses.TooManyTurns { limit } => limit * 100,
+            e => fail e,
+        }
+        assert limit == 400
+    }
+}

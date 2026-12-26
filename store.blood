@@ -1,0 +1,72 @@
+/// What a server keeps: the conversations that `previous_response_id` goes on from. And who may
+/// use it.
+namespace openresponses
+
+/// A conversation up to and including one response.
+pub struct openresponses.Conversation {
+    /// Who it belongs to, as `Access` named them. Nobody else finds it.
+    pub owner: str
+    pub model: str
+    pub items: Vec<openresponses.InputItem>
+}
+
+/// Keeps the conversations of requests that don't say `store: false`.
+pub shareable service openresponses.Store {
+    /// Keeps `c` under the response id `id`.
+    fn save(id: str, c: openresponses.Conversation) fails { openresponses.ApiError };
+    fn load(id: str) -> Option<openresponses.Conversation> from {} fails { openresponses.ApiError };
+}
+
+priv struct Kept {
+    conversations: Map<str, openresponses.Conversation> = Map.new()
+    /// The ids in the order they came, from `first` on.
+    order: Vec<str> = []
+    first: u64 = 0
+}
+
+/// Keeps the last `limit` conversations in memory.
+pub layer openresponses.Store.Memory(limit: u64): openresponses.Store {
+    let kept: std.sync.Shared<std.sync.Mutex<Kept>> = std.sync.Shared.new_mutex<Kept>(Kept {})
+    fn save(id: str, c: openresponses.Conversation) {
+        std.sync.Shared.with_mutex(kept) { mut k =>
+            k.conversations.insert(id.clone(), c.clone())
+            k.order.push(id.clone())
+            while k.order.len() - k.first > limit {
+                let _ = k.conversations.remove(k.order[k.first])
+                k.first += 1
+            }
+            // Let go of the forgotten ids now and then.
+            if k.first > limit {
+                let live = k.order.slice(k.first, k.order.len())
+                k.order = live
+                k.first = 0
+            }
+        }
+    }
+    fn load(id: str) -> Option<openresponses.Conversation> {
+        std.sync.Shared.with_mutex(kept) { mut k => k.conversations.get_cloned(id) }
+    }
+}
+
+/// Decides who may use a server.
+pub shareable service openresponses.Access {
+    /// The name of whoever sent the bearer token `token`, for keeping their conversations apart.
+    /// Fail with a `401` to refuse.
+    fn check(token: Option<str>) -> str from {} fails { openresponses.ApiError };
+}
+
+/// Lets everyone in, as one and the same.
+pub layer openresponses.Access.Open: openresponses.Access {
+    fn check(_token: Option<str>) -> str { "" }
+}
+
+/// Lets in whoever has one of `keys`, a name and its key each.
+pub layer openresponses.Access.Keys(keys: Vec<(str, openresponses.Secret)>): openresponses.Access {
+    fn check(token: Option<str>) -> str fails { openresponses.ApiError } {
+        let sent = token ?? ""
+        for (name, key) in keys {
+            if std.crypto.ct_eq(sent, key.reveal()) { return name.clone() }
+        }
+        fail openresponses.ApiError { status: 401, error: openresponses.ErrorBody { kind: .Some(.InvalidRequest), code: .Some("invalid_api_key"), message: "The API key is missing or wrong." } }
+    }
+}

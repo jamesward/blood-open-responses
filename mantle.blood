@@ -1,0 +1,103 @@
+/// Amazon Bedrock's Mantle endpoint, which speaks Open Responses at
+/// `https://bedrock-mantle.<region>.api.aws` and takes a Bedrock API key as a bearer token.
+namespace openresponses
+
+/// The regions that have a Mantle endpoint
+/// (https://docs.aws.amazon.com/bedrock/latest/userguide/endpoints-region-availability.html).
+priv const MANTLE_REGIONS: [str; 15] = [
+    "us-east-1", "us-east-2", "us-west-2", "eu-central-1", "eu-north-1", "eu-south-1", "eu-west-1", "eu-west-2",
+    "ap-northeast-1", "ap-south-1", "ap-southeast-2", "ap-southeast-3", "sa-east-1", "us-gov-east-1", "us-gov-west-1",
+]
+
+/// An AWS region that has a Mantle endpoint.
+@derive(Eq)
+pub struct openresponses.MantleRegion {
+    priv code: str
+}
+
+/// The region named `code`.
+pub fn openresponses.MantleRegion.parse(code: str) -> openresponses.MantleRegion fails { openresponses.MantleConfigError } {
+    for known in MANTLE_REGIONS {
+        if known == code { return openresponses.MantleRegion { code: code.clone() } }
+    }
+    fail openresponses.MantleConfigError.InvalidRegion { code: code.clone() }
+}
+
+pub fn openresponses.MantleRegion.us_east_1() -> openresponses.MantleRegion { openresponses.MantleRegion { code: "us-east-1" } }
+
+impl std.Show for openresponses.MantleRegion {
+    fn show(x: Self, mut s: str) { s.push(x.code) }
+}
+
+/// Which of Mantle's two bases serves a model. The model's card in the Bedrock user guide says
+/// which; the other answers "model isn't supported on this route".
+@derive(Eq, Show, Copy)
+pub enum openresponses.MantleApi {
+    /// `/v1`, for most models.
+    Standard
+    /// `/openai/v1`
+    OpenAi
+}
+
+pub fn openresponses.MantleApi.path(api: openresponses.MantleApi) -> str {
+    match api {
+        .Standard => "/v1",
+        .OpenAi => "/openai/v1",
+    }
+}
+
+/// How to reach Mantle.
+@derive(Show)
+pub struct openresponses.MantleConfig {
+    pub api_key: openresponses.Secret
+    pub aws_region: openresponses.MantleRegion = openresponses.MantleRegion.us_east_1()
+    pub api: openresponses.MantleApi = .Standard
+    /// An origin to use in place of the region's: a proxy, a VPC endpoint, or a test's server.
+    pub endpoint: Option<str> = .None
+}
+
+/// A client of the endpoint `m` describes.
+pub fn openresponses.MantleConfig.client(m: openresponses.MantleConfig) -> openresponses.Client {
+    let origin = m.endpoint ?? "https://bedrock-mantle.${m.aws_region}.api.aws"
+    openresponses.Client { base_url: "${origin}${m.api.path()}", api_key: .Some(m.api_key.clone()) }
+}
+
+/// Why the environment doesn't describe a Mantle endpoint.
+@derive(Eq)
+pub enum openresponses.MantleConfigError {
+    MissingApiKey
+    MissingModel
+    InvalidRegion { code: str }
+}
+
+impl std.Show for openresponses.MantleConfigError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .MissingApiKey => s.push("missing API key (set AWS_BEARER_TOKEN_BEDROCK)"),
+            .MissingModel => s.push("missing model ID (set BEDROCK_MODEL_ID)"),
+            .InvalidRegion { code } => s.push("no Bedrock Mantle endpoint in AWS region '${code}'"),
+        }
+    }
+}
+
+/// The key in `AWS_BEARER_TOKEN_BEDROCK` and the region in `AWS_REGION` (`us-east-1` without).
+/// Set `api` on the answer for a model that `/openai/v1` serves.
+pub fn openresponses.MantleConfig.from_env() -> openresponses.MantleConfig needs { std.sys.Env } fails { openresponses.MantleConfigError } {
+    let key = env_value("AWS_BEARER_TOKEN_BEDROCK") ?? fail openresponses.MantleConfigError.MissingApiKey
+    let aws_region = match env_value("AWS_REGION") {
+        .Some(code) => openresponses.MantleRegion.parse(code)?,
+        .None => openresponses.MantleRegion.us_east_1(),
+    }
+    openresponses.MantleConfig { api_key: openresponses.Secret.new(key), aws_region }
+}
+
+/// The model in `BEDROCK_MODEL_ID`.
+pub fn openresponses.mantle_model_from_env() -> str needs { std.sys.Env } fails { openresponses.MantleConfigError } {
+    env_value("BEDROCK_MODEL_ID") ?? fail openresponses.MantleConfigError.MissingModel
+}
+
+/// The variable's value, unless it's empty.
+priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? ""
+    if value.is_empty() { .None } else { .Some(value) }
+}

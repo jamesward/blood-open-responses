@@ -1,0 +1,55 @@
+/// Errors, as servers report them.
+namespace openresponses
+
+/// The error object of an HTTP error, an `error` event, or a WebSocket error.
+@derive(std.Json, Eq)
+pub struct openresponses.ErrorBody {
+    @std.Json(rename: "type", omit_empty) pub kind: Option<openresponses.ErrorType> = .None
+    pub code: Option<str> = .None
+    pub message: str
+    pub param: Option<str> = .None
+}
+
+/// An error with its HTTP status. A `Responder` fails with one to refuse a request.
+@derive(Eq)
+pub struct openresponses.ApiError {
+    pub status: u16
+    pub error: openresponses.ErrorBody
+}
+
+impl std.Show for openresponses.ApiError {
+    fn show(x: Self, mut s: str) {
+        s.push("HTTP ${x.status}")
+        if x.error.code is .Some(code) { s.push(" ${code}") } else if x.error.kind is .Some(kind) { s.push(" ${kind}") }
+        s.push(": ${x.error.message}")
+    }
+}
+
+/// The error object on its own, as an HTTP error's body has it.
+@derive(std.Json)
+priv struct ErrorEnvelope { error: openresponses.ErrorBody }
+
+/// The request is wrong: `400`. `param` names the field at fault.
+pub fn openresponses.ApiError.invalid(message: str, param: Option<str>) -> openresponses.ApiError {
+    openresponses.ApiError { status: 400, error: openresponses.ErrorBody { kind: .Some(.InvalidRequest), message: message.clone(), param: param.clone() } }
+}
+
+/// There's no such thing: `404`.
+pub fn openresponses.ApiError.not_found(message: str, param: Option<str>) -> openresponses.ApiError {
+    openresponses.ApiError { status: 404, error: openresponses.ErrorBody { kind: .Some(.NotFound), message: message.clone(), param: param.clone() } }
+}
+
+/// The model failed at a valid request: `500`.
+pub fn openresponses.ApiError.model(message: str) -> openresponses.ApiError {
+    openresponses.ApiError { status: 500, error: openresponses.ErrorBody { kind: .Some(.Model), message: message.clone() } }
+}
+
+/// The server failed: `500`.
+pub fn openresponses.ApiError.server(message: str) -> openresponses.ApiError {
+    openresponses.ApiError { status: 500, error: openresponses.ErrorBody { kind: .Some(.Server), message: message.clone() } }
+}
+
+/// The response `id` a request goes on from isn't there: `400`, as the specification's example has it.
+pub fn openresponses.ApiError.previous_response_not_found(id: str) -> openresponses.ApiError {
+    openresponses.ApiError { status: 400, error: openresponses.ErrorBody { kind: .Some(.InvalidRequest), code: .Some("previous_response_not_found"), message: "Previous response with id '${id}' not found.", param: .Some("previous_response_id") } }
+}

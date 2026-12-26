@@ -1,0 +1,479 @@
+/// The protocol's string enumerations. Each is open: a value this library doesn't know decodes as
+/// `Other` and encodes back unchanged, so a newer server's response never fails to decode.
+namespace openresponses
+
+/// Reads a JSON string at `at`.
+priv fn read_code(bytes: [u8], mut at: u64, depth: u64) -> str fails { std.json.Bad } {
+    std.Json.from_json_at<str>(bytes, mut at, depth)?
+}
+
+priv fn missing_code() -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: "str", found: std.json.Token.Missing }
+}
+
+/// How far an item has got.
+@derive(Eq)
+pub enum openresponses.ItemStatus {
+    InProgress
+    Completed
+    Incomplete
+    /// Any other value, as sent.
+    Other(str)
+}
+
+/// The value on the wire.
+pub fn openresponses.ItemStatus.code(x: openresponses.ItemStatus) -> str {
+    match x {
+        .InProgress => "in_progress",
+        .Completed => "completed",
+        .Incomplete => "incomplete",
+        .Other(code) => code.clone(),
+    }
+}
+
+/// The value `code` stands for.
+pub fn openresponses.ItemStatus.of(code: str) -> openresponses.ItemStatus {
+    match code {
+        "in_progress" => .InProgress,
+        "completed" => .Completed,
+        "incomplete" => .Incomplete,
+        _ => .Other(code.clone()),
+    }
+}
+
+impl std.Json for openresponses.ItemStatus {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.code(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.ItemStatus fails { std.json.Bad } { openresponses.ItemStatus.of(read_code(bytes, mut at, 0)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.ItemStatus fails { std.json.Bad } { openresponses.ItemStatus.of(read_code(bytes, mut at, depth)?) }
+    fn absent() -> openresponses.ItemStatus fails { std.json.Bad } { fail missing_code() }
+}
+
+impl std.Show for openresponses.ItemStatus {
+    fn show(x: Self, mut s: str) { s.push(x.code()) }
+}
+
+/// How far a response has got.
+@derive(Eq)
+pub enum openresponses.ResponseStatus {
+    Queued
+    InProgress
+    Completed
+    Failed
+    Incomplete
+    Cancelled
+    /// Any other value, as sent.
+    Other(str)
+}
+
+/// The value on the wire.
+pub fn openresponses.ResponseStatus.code(x: openresponses.ResponseStatus) -> str {
+    match x {
+        .Queued => "queued",
+        .InProgress => "in_progress",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Incomplete => "incomplete",
+        .Cancelled => "cancelled",
+        .Other(code) => code.clone(),
+    }
+}
+
+/// The value `code` stands for.
+pub fn openresponses.ResponseStatus.of(code: str) -> openresponses.ResponseStatus {
+    match code {
+        "queued" => .Queued,
+        "in_progress" => .InProgress,
+        "completed" => .Completed,
+        "failed" => .Failed,
+        "incomplete" => .Incomplete,
+        "cancelled" => .Cancelled,
+        _ => .Other(code.clone()),
+    }
+}
+
+impl std.Json for openresponses.ResponseStatus {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.code(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.ResponseStatus fails { std.json.Bad } { openresponses.ResponseStatus.of(read_code(bytes, mut at, 0)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.ResponseStatus fails { std.json.Bad } { openresponses.ResponseStatus.of(read_code(bytes, mut at, depth)?) }
+    fn absent() -> openresponses.ResponseStatus fails { std.json.Bad } { fail missing_code() }
+}
+
+impl std.Show for openresponses.ResponseStatus {
+    fn show(x: Self, mut s: str) { s.push(x.code()) }
+}
+
+/// Whether an assistant message is a remark along the way or the answer.
+@derive(Eq)
+pub enum openresponses.Phase {
+    Commentary
+    FinalAnswer
+    /// Any other value, as sent.
+    Other(str)
+}
+
+/// The value on the wire.
+pub fn openresponses.Phase.code(x: openresponses.Phase) -> str {
+    match x {
+        .Commentary => "commentary",
+        .FinalAnswer => "final_answer",
+        .Other(code) => code.clone(),
+    }
+}
+
+/// The value `code` stands for.
+pub fn openresponses.Phase.of(code: str) -> openresponses.Phase {
+    match code {
+        "commentary" => .Commentary,
+        "final_answer" => .FinalAnswer,
+        _ => .Other(code.clone()),
+    }
+}
+
+impl std.Json for openresponses.Phase {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.code(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.Phase fails { std.json.Bad } { openresponses.Phase.of(read_code(bytes, mut at, 0)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.Phase fails { std.json.Bad } { openresponses.Phase.of(read_code(bytes, mut at, depth)?) }
+    fn absent() -> openresponses.Phase fails { std.json.Bad } { fail missing_code() }
+}
+
+impl std.Show for openresponses.Phase {
+    fn show(x: Self, mut s: str) { s.push(x.code()) }
+}
+
+/// How closely the model looks at an image.
+@derive(Eq)
+pub enum openresponses.ImageDetail {
+    Low
+    High
+    Auto
+    /// Any other value, as sent.
+    Other(str)
+}
+
+/// The value on the wire.
+pub fn openresponses.ImageDetail.code(x: openresponses.ImageDetail) -> str {
+    match x {
+        .Low => "low",
+        .High => "high",
+        .Auto => "auto",
+        .Other(code) => code.clone(),
+    }
+}
+
+/// The value `code` stands for.
+pub fn openresponses.ImageDetail.of(code: str) -> openresponses.ImageDetail {
+    match code {
+        "low" => .Low,
+        "high" => .High,
+        "auto" => .Auto,
+        _ => .Other(code.clone()),
+    }
+}
+
+impl std.Json for openresponses.ImageDetail {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.code(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.ImageDetail fails { std.json.Bad } { openresponses.ImageDetail.of(read_code(bytes, mut at, 0)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.ImageDetail fails { std.json.Bad } { openresponses.ImageDetail.of(read_code(bytes, mut at, depth)?) }
+    fn absent() -> openresponses.ImageDetail fails { std.json.Bad } { fail missing_code() }
+}
+
+impl std.Show for openresponses.ImageDetail {
+    fn show(x: Self, mut s: str) { s.push(x.code()) }
+}
+
+/// How much the model reasons.
+@derive(Eq)
+pub enum openresponses.ReasoningEffort {
+    Off
+    Low
+    Medium
+    High
+    XHigh
+    /// Any other value, as sent.
+    Other(str)
+}
+
+/// The value on the wire.
+pub fn openresponses.ReasoningEffort.code(x: openresponses.ReasoningEffort) -> str {
+    match x {
+        .Off => "none",
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+        .XHigh => "xhigh",
+        .Other(code) => code.clone(),
+    }
+}
+
+/// The value `code` stands for.
+pub fn openresponses.ReasoningEffort.of(code: str) -> openresponses.ReasoningEffort {
+    match code {
+        "none" => .Off,
+        "low" => .Low,
+        "medium" => .Medium,
+        "high" => .High,
+        "xhigh" => .XHigh,
+        _ => .Other(code.clone()),
+    }
+}
+
+impl std.Json for openresponses.ReasoningEffort {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.code(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.ReasoningEffort fails { std.json.Bad } { openresponses.ReasoningEffort.of(read_code(bytes, mut at, 0)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.ReasoningEffort fails { std.json.Bad } { openresponses.ReasoningEffort.of(read_code(bytes, mut at, depth)?) }
+    fn absent() -> openresponses.ReasoningEffort fails { std.json.Bad } { fail missing_code() }
+}
+
+impl std.Show for openresponses.ReasoningEffort {
+    fn show(x: Self, mut s: str) { s.push(x.code()) }
+}
+
+/// How detailed a reasoning summary is.
+@derive(Eq)
+pub enum openresponses.ReasoningSummary {
+    Concise
+    Detailed
+    Auto
+    /// Any other value, as sent.
+    Other(str)
+}
+
+/// The value on the wire.
+pub fn openresponses.ReasoningSummary.code(x: openresponses.ReasoningSummary) -> str {
+    match x {
+        .Concise => "concise",
+        .Detailed => "detailed",
+        .Auto => "auto",
+        .Other(code) => code.clone(),
+    }
+}
+
+/// The value `code` stands for.
+pub fn openresponses.ReasoningSummary.of(code: str) -> openresponses.ReasoningSummary {
+    match code {
+        "concise" => .Concise,
+        "detailed" => .Detailed,
+        "auto" => .Auto,
+        _ => .Other(code.clone()),
+    }
+}
+
+impl std.Json for openresponses.ReasoningSummary {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.code(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.ReasoningSummary fails { std.json.Bad } { openresponses.ReasoningSummary.of(read_code(bytes, mut at, 0)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.ReasoningSummary fails { std.json.Bad } { openresponses.ReasoningSummary.of(read_code(bytes, mut at, depth)?) }
+    fn absent() -> openresponses.ReasoningSummary fails { std.json.Bad } { fail missing_code() }
+}
+
+impl std.Show for openresponses.ReasoningSummary {
+    fn show(x: Self, mut s: str) { s.push(x.code()) }
+}
+
+/// How long the model's text is.
+@derive(Eq)
+pub enum openresponses.Verbosity {
+    Low
+    Medium
+    High
+    /// Any other value, as sent.
+    Other(str)
+}
+
+/// The value on the wire.
+pub fn openresponses.Verbosity.code(x: openresponses.Verbosity) -> str {
+    match x {
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+        .Other(code) => code.clone(),
+    }
+}
+
+/// The value `code` stands for.
+pub fn openresponses.Verbosity.of(code: str) -> openresponses.Verbosity {
+    match code {
+        "low" => .Low,
+        "medium" => .Medium,
+        "high" => .High,
+        _ => .Other(code.clone()),
+    }
+}
+
+impl std.Json for openresponses.Verbosity {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.code(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.Verbosity fails { std.json.Bad } { openresponses.Verbosity.of(read_code(bytes, mut at, 0)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.Verbosity fails { std.json.Bad } { openresponses.Verbosity.of(read_code(bytes, mut at, depth)?) }
+    fn absent() -> openresponses.Verbosity fails { std.json.Bad } { fail missing_code() }
+}
+
+impl std.Show for openresponses.Verbosity {
+    fn show(x: Self, mut s: str) { s.push(x.code()) }
+}
+
+/// Whether the server may drop earlier input that doesn't fit the model's context.
+@derive(Eq)
+pub enum openresponses.Truncation {
+    Auto
+    Disabled
+    /// Any other value, as sent.
+    Other(str)
+}
+
+/// The value on the wire.
+pub fn openresponses.Truncation.code(x: openresponses.Truncation) -> str {
+    match x {
+        .Auto => "auto",
+        .Disabled => "disabled",
+        .Other(code) => code.clone(),
+    }
+}
+
+/// The value `code` stands for.
+pub fn openresponses.Truncation.of(code: str) -> openresponses.Truncation {
+    match code {
+        "auto" => .Auto,
+        "disabled" => .Disabled,
+        _ => .Other(code.clone()),
+    }
+}
+
+impl std.Json for openresponses.Truncation {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.code(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.Truncation fails { std.json.Bad } { openresponses.Truncation.of(read_code(bytes, mut at, 0)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.Truncation fails { std.json.Bad } { openresponses.Truncation.of(read_code(bytes, mut at, depth)?) }
+    fn absent() -> openresponses.Truncation fails { std.json.Bad } { fail missing_code() }
+}
+
+impl std.Show for openresponses.Truncation {
+    fn show(x: Self, mut s: str) { s.push(x.code()) }
+}
+
+/// How urgently the request is processed.
+@derive(Eq)
+pub enum openresponses.ServiceTier {
+    Auto
+    Default
+    Flex
+    Priority
+    /// Any other value, as sent.
+    Other(str)
+}
+
+/// The value on the wire.
+pub fn openresponses.ServiceTier.code(x: openresponses.ServiceTier) -> str {
+    match x {
+        .Auto => "auto",
+        .Default => "default",
+        .Flex => "flex",
+        .Priority => "priority",
+        .Other(code) => code.clone(),
+    }
+}
+
+/// The value `code` stands for.
+pub fn openresponses.ServiceTier.of(code: str) -> openresponses.ServiceTier {
+    match code {
+        "auto" => .Auto,
+        "default" => .Default,
+        "flex" => .Flex,
+        "priority" => .Priority,
+        _ => .Other(code.clone()),
+    }
+}
+
+impl std.Json for openresponses.ServiceTier {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.code(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.ServiceTier fails { std.json.Bad } { openresponses.ServiceTier.of(read_code(bytes, mut at, 0)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.ServiceTier fails { std.json.Bad } { openresponses.ServiceTier.of(read_code(bytes, mut at, depth)?) }
+    fn absent() -> openresponses.ServiceTier fails { std.json.Bad } { fail missing_code() }
+}
+
+impl std.Show for openresponses.ServiceTier {
+    fn show(x: Self, mut s: str) { s.push(x.code()) }
+}
+
+/// Extra output a request asks for.
+@derive(Eq)
+pub enum openresponses.Include {
+    ReasoningEncryptedContent
+    OutputTextLogprobs
+    /// Any other value, as sent.
+    Other(str)
+}
+
+/// The value on the wire.
+pub fn openresponses.Include.code(x: openresponses.Include) -> str {
+    match x {
+        .ReasoningEncryptedContent => "reasoning.encrypted_content",
+        .OutputTextLogprobs => "message.output_text.logprobs",
+        .Other(code) => code.clone(),
+    }
+}
+
+/// The value `code` stands for.
+pub fn openresponses.Include.of(code: str) -> openresponses.Include {
+    match code {
+        "reasoning.encrypted_content" => .ReasoningEncryptedContent,
+        "message.output_text.logprobs" => .OutputTextLogprobs,
+        _ => .Other(code.clone()),
+    }
+}
+
+impl std.Json for openresponses.Include {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.code(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.Include fails { std.json.Bad } { openresponses.Include.of(read_code(bytes, mut at, 0)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.Include fails { std.json.Bad } { openresponses.Include.of(read_code(bytes, mut at, depth)?) }
+    fn absent() -> openresponses.Include fails { std.json.Bad } { fail missing_code() }
+}
+
+impl std.Show for openresponses.Include {
+    fn show(x: Self, mut s: str) { s.push(x.code()) }
+}
+
+/// What kind of failure an error is.
+@derive(Eq)
+pub enum openresponses.ErrorType {
+    Server
+    InvalidRequest
+    NotFound
+    Model
+    TooManyRequests
+    /// Any other value, as sent.
+    Other(str)
+}
+
+/// The value on the wire.
+pub fn openresponses.ErrorType.code(x: openresponses.ErrorType) -> str {
+    match x {
+        .Server => "server_error",
+        .InvalidRequest => "invalid_request",
+        .NotFound => "not_found",
+        .Model => "model_error",
+        .TooManyRequests => "too_many_requests",
+        .Other(code) => code.clone(),
+    }
+}
+
+/// The value `code` stands for.
+pub fn openresponses.ErrorType.of(code: str) -> openresponses.ErrorType {
+    match code {
+        "server_error" => .Server,
+        // The specification's table says the first, its example the second.
+        "invalid_request" | "invalid_request_error" => .InvalidRequest,
+        "not_found" => .NotFound,
+        "model_error" => .Model,
+        "too_many_requests" => .TooManyRequests,
+        _ => .Other(code.clone()),
+    }
+}
+
+impl std.Json for openresponses.ErrorType {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.code(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.ErrorType fails { std.json.Bad } { openresponses.ErrorType.of(read_code(bytes, mut at, 0)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.ErrorType fails { std.json.Bad } { openresponses.ErrorType.of(read_code(bytes, mut at, depth)?) }
+    fn absent() -> openresponses.ErrorType fails { std.json.Bad } { fail missing_code() }
+}
+
+impl std.Show for openresponses.ErrorType {
+    fn show(x: Self, mut s: str) { s.push(x.code()) }
+}

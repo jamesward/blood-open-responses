@@ -1,0 +1,264 @@
+/// Open Responses over WebSockets: one task holds every socket, and the job tasks write the
+/// responses. A connection's requests are answered one at a time, in order.
+namespace openresponses
+
+/// A connection that has just become a WebSocket.
+priv struct Arrival {
+    fd: i32
+    buffered: std.bytes.Bytes
+    owner: str
+}
+
+/// An open WebSocket.
+priv struct SocketState {
+    fd: i32
+    owner: str
+    rx: std.bytes.Bytes
+    /// What to send, from `sent` on.
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// The message whose last fragment hasn't come yet.
+    partial: Option<std.bytes.Bytes> = .None
+    /// Messages not answered yet.
+    waiting: Vec<str> = []
+    /// The response being written, or 0.
+    stream: u64 = 0
+    last: Option<LastTurn> = .None
+    opened: u64
+    /// Close once `tx` is sent.
+    closing: bool = false
+    /// Nothing more to do but close the descriptor.
+    dead: bool = false
+}
+
+/// The most requests a connection may have waiting.
+priv const MAX_WAITING: u64 = 64
+
+/// Holds the sockets that arrive until `jobs` closes.
+priv fn serve_sockets(config: openresponses.ServeConfig, arrivals: std.sync.Channel<Arrival>, jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return refuse_sockets(arrivals, jobs) }
+    let sockets: Vec<SocketState> = []
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        // The reactor has stopped by then, so nothing arrives after this.
+        let stopping = jobs.is_closed()
+        let arrived: Vec<Arrival> = []
+        let _ = arrivals.drain(mut arrived)
+        for a in arrived {
+            let state = SocketState { fd: a.fd, owner: a.owner.clone(), rx: a.buffered.clone(), opened: std.sys.Clock.now() }
+            if watch_socket(mut poll, a.fd) { read_messages(mut state, config) } else { state.dead = true }
+            sockets.push(state)
+        }
+        let i: u64 = 0
+        while i < sockets.len() {
+            let s = sockets.swap_remove(i) ?? break
+            let ready = false
+            for e in events { if e.token.raw == s.fd.to_u64() { ready = true } }
+            if ready { read_socket(mut s, config) }
+            if stopping { close_socket(mut s, http.WS_CLOSE_GOING_AWAY) }
+            step_socket(mut s, config, jobs, boxes)
+            if s.dead || stopping {
+                drop_box(boxes, s.stream)
+                // Which takes it off the poll queue too.
+                std.sys.Net.close_quiet(std.os.from_raw(s.fd))
+            } else {
+                sockets.push(s)
+                sockets.swap(i, sockets.len() - 1)
+                i += 1
+            }
+        }
+        if stopping { break }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(TICK_MS * 1_000_000)) catch {
+            std.sys.IoError { .. } => {
+                events.clear()
+                std.sys.Clock.sleep(std.time.millis(TICK_MS.to_i64()))
+                0u64
+            },
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// Without a poll queue there are no WebSockets: closes what arrives.
+priv fn refuse_sockets(arrivals: std.sync.Channel<Arrival>, jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let stopping = jobs.is_closed()
+        let arrived: Vec<Arrival> = []
+        let _ = arrivals.drain(mut arrived)
+        for a in arrived { std.sys.Net.close_quiet(std.os.from_raw(a.fd)) }
+        if stopping { return }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Has `poll` report `fd` when it can be read.
+priv fn watch_socket(mut poll: std.sys.Poller, fd: i32) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let owned = std.os.from_raw(fd)
+    let ok = try {
+        std.sys.Net.set_nonblocking(owned, true)?
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move owned)
+    ok
+}
+
+/// Whether `e` only says to try again later.
+priv fn would_block(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Reads what has come, and takes the messages out of it.
+priv fn read_socket(mut s: SocketState, config: openresponses.ServeConfig) needs { std.sys.Net } {
+    let fd = std.os.from_raw(s.fd)
+    let got = try std.sys.Net.recv_upto(fd, mut s.rx, 65_536)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(0) => s.dead = true,
+        .Ok(_) => read_messages(mut s, config),
+        .Err(e) => if !would_block(e) { s.dead = true },
+    }
+}
+
+/// Takes the whole frames out of `rx`.
+priv fn read_messages(mut s: SocketState, config: openresponses.ServeConfig) {
+    let at: u64 = 0
+    while !s.closing {
+        let decoded = http.ws_decode_frame(s.rx.view_of()[at..s.rx.len()], config.max_body)
+        match decoded {
+            .Incomplete => break,
+            .TooLarge { .. } => close_socket(mut s, http.WS_CLOSE_MESSAGE_TOO_BIG),
+            .Malformed => close_socket(mut s, http.WS_CLOSE_PROTOCOL_ERROR),
+            .Frame { frame, consumed } => {
+                at += consumed
+                read_frame(mut s, frame, config.max_body)
+            },
+        }
+    }
+    if at > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(s.rx.view_of()[at..s.rx.len()])
+        s.rx = rest
+    }
+}
+
+priv fn read_frame(mut s: SocketState, frame: http.WsFrame, max: u64) {
+    if !frame.masked { return close_socket(mut s, http.WS_CLOSE_PROTOCOL_ERROR) }
+    match frame.opcode {
+        http.WS_OPCODE_PING => http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None),
+        http.WS_OPCODE_PONG => (),
+        http.WS_OPCODE_CLOSE => close_socket(mut s, http.WS_CLOSE_NORMAL),
+        http.WS_OPCODE_TEXT | http.WS_OPCODE_CONTINUATION => {
+            // A new message can't begin inside another.
+            if s.partial.is_some() != (frame.opcode == http.WS_OPCODE_CONTINUATION) { return close_socket(mut s, http.WS_CLOSE_PROTOCOL_ERROR) }
+            let whole = std.mem.replace(mut s.partial, Option<std.bytes.Bytes>.None) ?? std.bytes.Bytes.new()
+            if whole.len() + frame.payload.len() > max { return close_socket(mut s, http.WS_CLOSE_MESSAGE_TOO_BIG) }
+            whole.push_bytes(frame.payload.view_of())
+            if !frame.fin {
+                s.partial = .Some(whole)
+                return
+            }
+            let text = std.bytes.to_str(whole.view_of()) catch { std.Malformed { .. } => return close_socket(mut s, http.WS_CLOSE_INVALID_PAYLOAD) }
+            if s.waiting.len() >= MAX_WAITING { return close_socket(mut s, http.WS_CLOSE_POLICY_VIOLATION) }
+            s.waiting.push(text)
+        },
+        _ => close_socket(mut s, http.WS_CLOSE_UNSUPPORTED_DATA),
+    }
+}
+
+/// Sends a close frame with `code`, and closes once it's out.
+priv fn close_socket(mut s: SocketState, code: u16) {
+    if s.closing { return }
+    http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_CLOSE, [(code >> 8).to_u8(), (code & 0xff).to_u8()], .None)
+    s.closing = true
+}
+
+priv fn queue_text(mut s: SocketState, text: str) {
+    http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_TEXT, text, .None)
+}
+
+/// Passes on what the response being written has to send, starts on the next message, and sends.
+priv fn step_socket(mut s: SocketState, config: openresponses.ServeConfig, jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) needs { std.sys.Net, std.sys.Clock } {
+    if !s.closing && s.stream != 0 {
+        match take_box(boxes, s.stream) {
+            .Some(box) => {
+                for m in box.messages { queue_text(mut s, m) }
+                if box.ended {
+                    s.last = box.last.clone()
+                    s.stream = 0
+                }
+            },
+            // It fell too far behind.
+            .None => {
+                s.stream = 0
+                close_socket(mut s, http.WS_CLOSE_POLICY_VIOLATION)
+            },
+        }
+    }
+    if !s.closing && s.stream == 0 {
+        if (std.sys.Clock.now() - s.opened) / 1_000_000 >= config.socket_ms {
+            let e = openresponses.ApiError.invalid("This connection has reached its time limit. Open a new one to go on.", .None)
+            e.error.code = .Some("websocket_connection_limit_reached")
+            queue_text(mut s, error_message(e))
+            close_socket(mut s, http.WS_CLOSE_NORMAL)
+        } else if !s.waiting.is_empty() {
+            let message = s.waiting.remove(0) ?? ""
+            s.stream = open_box(boxes)
+            let _ = jobs.send(Job.Socket { stream: s.stream, message, owner: s.owner.clone(), last: s.last.clone() })
+        }
+    }
+    flush_socket(mut s)
+    if s.closing && s.sent == s.tx.len() { s.dead = true }
+}
+
+/// Sends as much as the connection takes.
+priv fn flush_socket(mut s: SocketState) needs { std.sys.Net } {
+    let fd = std.os.from_raw(s.fd)
+    while s.sent < s.tx.len() && !s.dead {
+        match (try std.sys.Net.send_from(fd, s.tx, s.sent)) {
+            .Ok(n) => s.sent += n,
+            .Err(e) => {
+                if !would_block(e) { s.dead = true }
+                break
+            },
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if s.sent == s.tx.len() && s.sent > 0 && !s.closing {
+        s.tx = std.bytes.Bytes.new()
+        s.sent = 0
+    }
+    if s.tx.len() - s.sent > MAX_OUTBOX { s.dead = true }
+}
+
+/// A WebSocket's error message.
+priv fn error_message(e: openresponses.ApiError) -> str {
+    std.json.encode(openresponses.Event.Error(openresponses.ErrorEvent { status: .Some(e.status), error: e.error.clone() }))
+}
+
+@derive(std.Json)
+priv struct SocketMessage {
+    r#type: str = ""
+}
+
+/// Answers `message` on `stream`, and says what the connection remembers next. A turn that fails
+/// makes it forget the response that it went on from.
+priv fn answer_message(message: str, owner: str, last: Option<LastTurn>, stream: u64, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) -> Option<LastTurn> needs { openresponses.Serving, std.sys.Clock, std.sys.Random } {
+    let previous: Option<str> = .None
+    try {
+        let kind = decode_request<SocketMessage>(message)?.r#type
+        if kind != "response.create" { fail openresponses.ApiError.invalid("Expected a response.create message, got '${kind}'.", .Some("type")) }
+        let req = decode_request<openresponses.Request>(message)?
+        previous = req.previous_response_id.clone()
+        let turn = prepare(req, owner, last)?
+        let response = new_response(turn)?
+        if run_turn(turn, owner, response, .Stream { stream, format: .Json, boxes: boxes.share() }) is .Response { last: .Some(l), .. } { return .Some(l.clone()) }
+    } catch {
+        e => { let _ = put_box(boxes, stream, error_message(e)) },
+    }
+    if last is .Some(l) && previous != .Some(l.id.clone()) { .Some(l.clone()) } else { .None }
+}

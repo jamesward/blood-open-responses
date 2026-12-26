@@ -1,0 +1,67 @@
+/// A stand-in for a model, for tests: what it says follows from what it's asked.
+namespace openresponses.conformance
+
+/// Calls the first function it may when a user asks for something and there is one, and
+/// otherwise says back what it was told last. What `Canned.compact` makes is the conversation
+/// itself, encoded.
+pub layer openresponses.conformance.Canned: openresponses.Responder {
+    fn respond(turn: openresponses.Turn, mut w: openresponses.ResponseWriter) -> openresponses.Finish fails { openresponses.ApiError, openresponses.Disconnected } {
+        let usage = openresponses.Usage { input_tokens: turn.input.len(), output_tokens: 1, total_tokens: turn.input.len() + 1 }
+        let last: Option<openresponses.InputItem> = if turn.input.is_empty() { .None } else { .Some(turn.input[turn.input.len() - 1].clone()) }
+        if last is .Some(.User(_)) && function_to_call(turn.request) is .Some(name) {
+            let _ = w.function_call(name, "{\"location\":\"San Francisco, CA\"}")?
+            return .Completed { usage: .Some(usage) }
+        }
+        if turn.request.reasoning.is_some() { w.reasoning("Saying it back.")? }
+        let said = match last {
+            .Some(item) => text_of(item),
+            .None => "",
+        }
+        if said == "fail" { fail openresponses.ApiError.model("the model fell over") }
+        w.text("You said: ")?
+        for word in said.split(" ") { w.text("${word} ")? }
+        if said == "stop" { return .Incomplete { reason: "max_output_tokens", usage: .Some(usage) } }
+        .Completed { usage: .Some(usage) }
+    }
+    fn compact(turn: openresponses.CompactTurn) -> openresponses.Compacted {
+        openresponses.Compacted {
+            encrypted_content: std.enc.hex_str_in(std.json.encode(turn.input), .Lower),
+            usage: openresponses.Usage { input_tokens: turn.input.len(), output_tokens: 1, total_tokens: turn.input.len() + 1 },
+        }
+    }
+}
+
+/// Answers from another server, over `http:`: a proxy. TLS belongs to one task, so each answer
+/// provides its own.
+pub layer openresponses.conformance.Relay(upstream: openresponses.Client): openresponses.Responder needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn respond(turn: openresponses.Turn, mut w: openresponses.ResponseWriter) -> openresponses.Finish fails { openresponses.ApiError, openresponses.Disconnected } {
+        provide { http.TlsNone, http.DnsLookup } { openresponses.relay(upstream, turn, mut w)? }
+    }
+    fn compact(turn: openresponses.CompactTurn) -> openresponses.Compacted fails { openresponses.ApiError } {
+        provide { http.TlsNone, http.DnsLookup } { openresponses.relay_compact(upstream, turn)? }
+    }
+}
+
+priv fn function_to_call(req: openresponses.Request) -> Option<str> {
+    let offered: Vec<str> = []
+    for t in req.tools.clone() ?? [] { if t is .Function(f) { offered.push(f.name.clone()) } }
+    match req.tool_choice {
+        .Some(.Mode(mode)) if mode == openresponses.ToolMode.None => .None,
+        .Some(.Function(f)) => .Some(f.name.clone()),
+        .Some(.Allowed(a)) => {
+            for t in a.tools { if t is .Function(f) { return .Some(f.name.clone()) } }
+            .None
+        },
+        _ => if offered.is_empty() { .None } else { .Some(offered[0].clone()) },
+    }
+}
+
+priv fn text_of(item: openresponses.InputItem) -> str {
+    let out = ""
+    match item {
+        .User(m) => for p in m.content { if p is .Text(t) { out.push(t.text) } else { out.push("(something to look at)") } },
+        .FunctionOutput(o) => if o.output is .Text(t) { out.push(t) },
+        _ => out.push("(something else)"),
+    }
+    out
+}
