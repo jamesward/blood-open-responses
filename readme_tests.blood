@@ -1,0 +1,120 @@
+/// The README's examples, so they keep compiling and working.
+namespace readme
+
+// README: Ask a model
+priv fn haiku(client: openresponses.Client, model: str) -> str needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    let response = client.create(openresponses.Request.new(model, "Write a haiku about blood oranges."))?
+    response.text_output()
+}
+
+// README: Amazon Bedrock
+priv fn from_bedrock() -> str needs { std.sys.Env, openresponses.ClientIo } fails { openresponses.MantleConfigError, openresponses.ClientError } {
+    let config = openresponses.MantleConfig.from_env()?
+    haiku(config.client(), openresponses.mantle_model_from_env()?)?
+}
+
+// README: Stream
+priv fn stream_text(client: openresponses.Client, req: openresponses.Request) needs { openresponses.ClientIo, std.sys.Stdio } fails { openresponses.ClientError, std.sys.IoError } {
+    let stream = client.stream(req)?
+    defer openresponses.ResponseStream.close(move stream)
+    while stream.next()? is .Some(event) {
+        if event is .TextDelta(e) { std.sys.Stdio.write_out(e.delta)? }
+    }
+}
+
+// README: Let it call functions
+@derive(std.Json)
+priv struct WeatherArgs { city: str }
+
+pub layer readme.Forecast: openresponses.Functions {
+    fn call(name: str, arguments: str) -> str fails { openresponses.FunctionFailed } {
+        if name != "weather" { fail openresponses.FunctionFailed { message: "there is no ${name}" } }
+        let args = std.json.decode<WeatherArgs>(arguments) catch { e => fail openresponses.FunctionFailed { message: e.format() } }
+        "It is sunny in ${args.city}."
+    }
+}
+
+pub fn readme.weather_request(model: str) -> openresponses.Request fails { std.json.Bad } {
+    openresponses.Request {
+        tools: .Some([openresponses.Tool.Function(openresponses.FunctionTool {
+            name: "weather",
+            description: .Some("The weather in a city"),
+            parameters: .Some(std.json.Value.parse(r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#)?),
+        })]),
+        ..openresponses.Request.new(model, "How is the weather in Turin?")
+    }
+}
+
+priv fn weather(client: openresponses.Client, model: str) -> str needs { openresponses.ClientIo } fails { std.json.Bad, openresponses.ClientError, openresponses.TooManyTurns } {
+    provide { openresponses.Api.Http(client), Forecast } {
+        openresponses.run(weather_request(model)?)?.response.text_output()
+    }
+}
+
+// README: Serve a model
+priv layer Parrot: openresponses.Responder {
+    fn respond(turn: openresponses.Turn, mut w: openresponses.ResponseWriter) -> openresponses.Finish fails { openresponses.ApiError, openresponses.Disconnected } {
+        w.text("There are ")?
+        w.text("${turn.input.len()} items so far.")?
+        .Completed { usage: .None }
+    }
+}
+
+priv fn serve_parrot(listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { openresponses.ServeError } {
+    let keys: Vec<(str, openresponses.Secret)> = [("ann", openresponses.Secret.new("ann-key"))]
+    provide { Parrot, openresponses.Store.Memory(10_000), openresponses.Access.Keys(keys) } {
+        openresponses.serve(openresponses.ServeConfig {}, listener)?
+    }
+}
+
+// README: Put a server in front of Bedrock
+priv layer Bedrock(config: openresponses.MantleConfig): openresponses.Responder needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn respond(turn: openresponses.Turn, mut w: openresponses.ResponseWriter) -> openresponses.Finish fails { openresponses.ApiError, openresponses.Disconnected } {
+        provide { http.tls.Live, http.DnsLookup } { openresponses.relay(config.client(), turn, mut w)? }
+    }
+}
+
+test "README: a client and a server" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = openresponses.Client { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1", api_key: .Some(openresponses.Secret.new("ann-key")) }
+        scope {
+            let server = fork { let _ = (try serve_parrot(listener)).ok() }
+            defer std.tasks.Task.cancel(move server)
+            assert haiku(client, "parrot")? == "There are 1 items so far."
+            stream_text(client, openresponses.Request.new("parrot", "hi"))?
+            assert weather(client, "parrot")? == "There are 1 items so far."
+        }
+    }
+}
+
+test "README: the forecast" {
+    provide { Forecast } {
+        assert openresponses.Functions.call("weather", "{\"city\":\"Turin\"}")? == "It is sunny in Turin."
+        assert (try openresponses.Functions.call("weather", "Turin")) is .Err(_)
+    }
+}
+
+test "README: a proxy hides what goes wrong with its own key" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let behind = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move behind)
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = openresponses.MantleConfig { api_key: openresponses.Secret.new("wrong"), endpoint: .Some("http://127.0.0.1:${std.sys.Net.local_port(behind)?}") }
+        let client = openresponses.Client { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1" }
+        scope {
+            let model = fork { let _ = (try serve_parrot(behind)).ok() }
+            defer std.tasks.Task.cancel(move model)
+            let proxy = fork {
+                provide { Bedrock(config), openresponses.Store.Memory(10), openresponses.Access.Open } {
+                    let _ = (try openresponses.serve(openresponses.ServeConfig {}, listener)).ok()
+                }
+            }
+            defer std.tasks.Task.cancel(move proxy)
+            let r = try client.create(openresponses.Request.new("m", "hi"))
+            assert r is .Err(.Refused { error, .. }) && error.status == 502
+        }
+    }
+}

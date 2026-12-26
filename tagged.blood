@@ -1,0 +1,61 @@
+/// JSON for the protocol's unions: objects told apart by their `type`. A union's members are plain
+/// `@derive(std.Json)` structs without the `type` field; the union's codec adds and reads it. A
+/// `type` this library doesn't know (`acme:search_result`) is kept as the JSON it came as, which
+/// the specification asks of clients.
+namespace openresponses
+
+/// The fields that tell a union's members apart.
+@derive(std.Json)
+priv struct Tag {
+    @std.Json(rename: "type") kind: Option<str>
+    role: Option<str>
+}
+
+/// The tag of the object at `at`, which stays where it is.
+priv fn peek_tag(bytes: [u8], at: u64, depth: u64) -> Tag fails { std.json.Bad } {
+    let probe = at
+    std.Json.from_json_at<Tag>(bytes, mut probe, depth)?
+}
+
+/// Writes `x`, a struct with at least one field written, as an object that starts with
+/// `"type":kind`.
+priv fn put_tagged<T: std.Json>(mut out: [u8], mut at: u64, kind: str, x: T) {
+    std.json.put(mut out, mut at, "{\"type\":")
+    std.Json.to_json(kind, mut out, mut at)
+    // The struct's own opening brace becomes the comma after the tag.
+    let brace = at
+    std.Json.to_json(x, mut out, mut at)
+    if brace < out.len() { out[brace] = ',' }
+}
+
+priv fn missing_object() -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: "object", found: std.json.Token.Missing }
+}
+
+/// Text, or a list of parts: the protocol lets many fields be either.
+@derive(Eq)
+pub enum openresponses.TextOr<T> {
+    Text(str)
+    Parts(Vec<T>)
+}
+
+impl<T: std.Json> std.Json for openresponses.TextOr<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Text(text) => std.Json.to_json(text, mut out, mut at),
+            .Parts(parts) => std.Json.to_json(parts, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.TextOr<T> fails { std.json.Bad } {
+        std.Json.from_json_at<openresponses.TextOr<T>>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.TextOr<T> fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len() && bytes[start] == '"' {
+            .Text(std.Json.from_json_at<str>(bytes, mut at, depth)?)
+        } else {
+            .Parts(std.Json.from_json_at<Vec<T>>(bytes, mut at, depth)?)
+        }
+    }
+    fn absent() -> openresponses.TextOr<T> fails { std.json.Bad } { fail missing_object() }
+}

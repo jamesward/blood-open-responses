@@ -1,0 +1,30 @@
+/// The test model as a server.
+namespace conformance.server
+
+/// Serves on `127.0.0.1:$PORT` (default 3000) until killed. With `UPSTREAM` set to another server's
+/// base URL it is a proxy for that one. Build with `blood build conformance.server.main`, then:
+/// `bun run bin/compliance-test.ts --base-url http://localhost:3000/v1 --api-key any`.
+pub fn conformance.server.main() -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, openresponses.Store.Memory(10_000), openresponses.Access.Open } {
+        let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "3000") ?? 3000
+        let r = try {
+            let listener = openresponses.listen_local(port.to_u16()) catch { e => fail openresponses.ServeError.Listener(e) }
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.eprintln("serving Open Responses on http://localhost:${port}/v1")
+            if std.sys.Env.var("UPSTREAM") is .Some(base_url) {
+                provide { openresponses.conformance.Relay(openresponses.Client { base_url }) } {
+                    openresponses.serve(openresponses.ServeConfig {}, listener)?
+                }
+            } else {
+                provide { openresponses.conformance.Canned } { openresponses.serve(openresponses.ServeConfig {}, listener)? }
+            }
+        }
+        match r {
+            .Ok(_) => 0,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("${e}")
+                1
+            },
+        }
+    }
+}

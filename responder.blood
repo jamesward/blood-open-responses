@@ -1,0 +1,409 @@
+/// What a program that serves Open Responses writes: a `Responder`, which answers a `Turn` through
+/// a `ResponseWriter`. The writer makes the protocol's events of it, whichever way the client asked
+/// for the response: as JSON, as an event stream, or on a WebSocket.
+namespace openresponses
+
+/// The model, or what stands for it.
+pub shareable service openresponses.Responder {
+    /// Answers `turn` by writing to `w`, and says how the response ends. Failing with an
+    /// `ApiError` fails the response. `Disconnected` comes from `w` when the client has gone:
+    /// let it through.
+    fn respond(turn: openresponses.Turn, mut w: openresponses.ResponseWriter) -> openresponses.Finish from {} fails { openresponses.ApiError, openresponses.Disconnected };
+
+    /// Compacts a conversation. A server without compaction leaves this as it is.
+    fn compact(_turn: openresponses.CompactTurn) -> openresponses.Compacted from {} fails { openresponses.ApiError } {
+        fail openresponses.ApiError.invalid("this server doesn't compact conversations", .None)
+    }
+}
+
+/// A request, checked, with the conversation it goes on from loaded.
+pub struct openresponses.Turn {
+    pub model: str
+    /// The whole conversation: every earlier item, then the request's. Item references are
+    /// replaced by the items.
+    pub input: Vec<openresponses.InputItem>
+    /// The request as it came. Its `input` holds only what's new.
+    pub request: openresponses.Request
+}
+
+/// A request to compact `input`, the whole conversation.
+pub struct openresponses.CompactTurn {
+    pub model: str
+    pub input: Vec<openresponses.InputItem>
+    pub request: openresponses.CompactRequest
+}
+
+/// A compacted conversation. `encrypted_content` is what the server needs to know what was said; the
+/// client can't be expected to read it, and passes it back as it is.
+pub struct openresponses.Compacted {
+    pub encrypted_content: str
+    pub usage: openresponses.Usage
+}
+
+/// How a response ends.
+@derive(Eq)
+pub enum openresponses.Finish {
+    Completed { usage: Option<openresponses.Usage> }
+    /// Cut short: `reason` is `max_output_tokens`, `content_filter` or the like.
+    Incomplete { reason: str, usage: Option<openresponses.Usage> }
+}
+
+/// The client went away.
+@derive(Eq, Show, Copy)
+pub struct openresponses.Disconnected {}
+
+/// Where a writer's events go.
+priv enum Output {
+    /// Nowhere: only the finished response counts.
+    Discard
+    /// To an outbox, which the task that holds the connection sends from.
+    Stream { stream: u64, format: Format, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>> }
+}
+
+/// What an event looks like on its way: a server-sent event, or a WebSocket's message.
+@derive(Copy, Eq)
+priv enum Format { Sse, Json }
+
+/// What each stream has yet to send. A box is gone once its client is.
+priv struct Outboxes {
+    boxes: Map<u64, Outbox> = Map.new()
+    next: u64 = 1
+    /// The stream each HTTP connection has.
+    conns: Map<u64, u64> = Map.new()
+    /// Who is upgrading to a WebSocket on each connection.
+    upgrades: Map<u64, str> = Map.new()
+}
+
+priv struct Outbox {
+    messages: Vec<str> = []
+    /// Their size, for `MAX_OUTBOX`.
+    size: u64 = 0
+    ended: bool = false
+    /// Once ended, what a WebSocket remembers.
+    last: Option<LastTurn> = .None
+}
+
+/// How much may wait for a client that reads slower than the model writes. One further behind is
+/// taken for gone.
+priv const MAX_OUTBOX: u64 = 67_108_864
+
+/// Opens a box, and answers its stream.
+priv fn open_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) -> u64 {
+    std.sync.Shared.with_mutex(boxes) { mut b =>
+        let id = b.next
+        b.next += 1
+        b.boxes.insert(id, Outbox {})
+        id
+    }
+}
+
+/// Puts `text` in the box of `stream`. Answers `false` once the client has gone.
+priv fn put_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64, text: str) -> bool {
+    std.sync.Shared.with_mutex(boxes) { mut b =>
+        let .Some(box) = b.boxes.remove(stream) else { return false }
+        if box.size + text.len() > MAX_OUTBOX { return false }
+        box.size += text.len()
+        box.messages.push(text.clone())
+        b.boxes.insert(stream, box)
+        true
+    }
+}
+
+/// Says that nothing more is coming on `stream`.
+priv fn end_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64, last: Option<LastTurn>) {
+    std.sync.Shared.with_mutex(boxes) { mut b =>
+        if b.boxes.remove(stream) is .Some(box) {
+            b.boxes.insert(stream, Outbox { ended: true, last: last.clone(), ..box.clone() })
+        }
+    }
+}
+
+/// Takes what waits on `stream`, and its box when that's the last. `None` when it has no box.
+priv fn take_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64) -> Option<Outbox> {
+    std.sync.Shared.with_mutex(boxes) { mut b =>
+        let found = b.boxes.remove(stream)
+        if found is .Some(box) && !box.ended { b.boxes.insert(stream, Outbox {}) }
+        found
+    }
+}
+
+/// Forgets `stream`, whose client has gone.
+priv fn drop_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64) {
+    std.sync.Shared.with_mutex(boxes) { mut b => let _ = b.boxes.remove(stream) }
+}
+
+/// The item being written piece by piece.
+priv enum OpenItem {
+    None
+    Message { id: str, phase: Option<openresponses.Phase>, text: str }
+    Reasoning { id: str, text: str }
+}
+
+/// Writes one response.
+pub linear struct openresponses.ResponseWriter {
+    priv response: openresponses.Response
+    priv output: Output
+    priv open: OpenItem
+    /// The next event's number.
+    priv sequence: u64
+    /// The next item's place in the output.
+    priv next_index: u64
+    /// The finished items with their places.
+    priv done: Vec<(u64, openresponses.Item)>
+}
+
+priv fn new_writer(move response: openresponses.Response, move output: Output) -> openresponses.ResponseWriter {
+    openresponses.ResponseWriter { response, output, open: OpenItem.None, sequence: 0, next_index: 0, done: [] }
+}
+
+/// Text of the answer. Successive calls add to one message.
+pub fn openresponses.ResponseWriter.text(mut w: openresponses.ResponseWriter, delta: str) fails { openresponses.ApiError, openresponses.Disconnected } {
+    if !(w.open is .Message { .. }) { w.message(.None)? }
+    if delta.is_empty() { return }
+    let item_id = add_text(mut w, delta)
+    let output_index = w.next_index
+    emit(mut w, .TextDelta(openresponses.TextDelta { item_id, output_index, delta: delta.clone() }))?
+}
+
+/// Begins a new message, labelled `phase`, for the `text` that follows.
+pub fn openresponses.ResponseWriter.message(mut w: openresponses.ResponseWriter, phase: Option<openresponses.Phase>) fails { openresponses.ApiError, openresponses.Disconnected } {
+    close_item(mut w)?
+    let id = item_id(w, "msg")
+    let output_index = w.next_index
+    w.open = OpenItem.Message { id: id.clone(), phase: phase.clone(), text: "" }
+    emit(mut w, .ItemAdded(openresponses.ItemEvent { output_index, item: .Message(openresponses.Message { id: id.clone(), content: [], status: .InProgress, phase: phase.clone() }) }))?
+    emit(mut w, .PartAdded(openresponses.PartEvent { item_id: id, output_index, part: .OutputText(openresponses.OutputText { text: "" }) }))?
+}
+
+/// Text of the model's reasoning. Successive calls add to one reasoning item.
+pub fn openresponses.ResponseWriter.reasoning(mut w: openresponses.ResponseWriter, delta: str) fails { openresponses.ApiError, openresponses.Disconnected } {
+    let output_index = w.next_index
+    if !(w.open is .Reasoning { .. }) {
+        close_item(mut w)?
+        output_index = w.next_index
+        let id = item_id(w, "rs")
+        w.open = OpenItem.Reasoning { id: id.clone(), text: "" }
+        emit(mut w, .ItemAdded(openresponses.ItemEvent { output_index, item: .Reasoning(openresponses.Reasoning { id: id.clone() }) }))?
+        emit(mut w, .PartAdded(openresponses.PartEvent { item_id: id, output_index, part: .ReasoningText(openresponses.TextPart { text: "" }) }))?
+    }
+    if delta.is_empty() { return }
+    let item_id = add_text(mut w, delta)
+    emit(mut w, .ReasoningDelta(openresponses.TextDelta { item_id, output_index, delta: delta.clone() }))?
+}
+
+/// A call of function `name` with `arguments`, JSON text. Answers the call's id.
+pub fn openresponses.ResponseWriter.function_call(mut w: openresponses.ResponseWriter, name: str, arguments: str) -> str fails { openresponses.ApiError, openresponses.Disconnected } {
+    close_item(mut w)?
+    let id = item_id(w, "fc")
+    let call_id = item_id(w, "call")
+    let output_index = w.next_index
+    let call = openresponses.FunctionCall { id: id.clone(), call_id: call_id.clone(), name: name.clone(), arguments: "", status: .InProgress }
+    emit(mut w, .ItemAdded(openresponses.ItemEvent { output_index, item: .FunctionCall(call.clone()) }))?
+    emit(mut w, .ArgumentsDelta(openresponses.ArgumentsDelta { item_id: id.clone(), output_index, delta: arguments.clone() }))?
+    emit(mut w, .ArgumentsDone(openresponses.ArgumentsDone { item_id: id, output_index, arguments: arguments.clone() }))?
+    call.arguments = arguments.clone()
+    call.status = .Completed
+    emit(mut w, .ItemDone(openresponses.ItemEvent { output_index, item: .FunctionCall(call) }))?
+    call_id
+}
+
+/// A whole item, such as a hosted tool's or a refusal.
+pub fn openresponses.ResponseWriter.item(mut w: openresponses.ResponseWriter, item: openresponses.Item) fails { openresponses.ApiError, openresponses.Disconnected } {
+    close_item(mut w)?
+    let output_index = w.next_index
+    emit(mut w, .ItemAdded(openresponses.ItemEvent { output_index, item: item.clone() }))?
+    emit(mut w, .ItemDone(openresponses.ItemEvent { output_index, item: item.clone() }))?
+}
+
+/// Sends `event`, for a responder that has the protocol's events already, such as a proxy. It is
+/// numbered here. The events about the response as a whole are the server's to send, so they are
+/// dropped.
+pub fn openresponses.ResponseWriter.event(mut w: openresponses.ResponseWriter, event: openresponses.Event) fails { openresponses.ApiError, openresponses.Disconnected } {
+    match event {
+        .Created(_) | .Queued(_) | .InProgress(_) | .Completed(_) | .Failed(_) | .Incomplete(_) | .Error(_) => (),
+        _ => emit(mut w, event.clone())?,
+    }
+}
+
+/// Fails `Disconnected` once the client has gone, for a responder that is long in writing.
+pub fn openresponses.ResponseWriter.check(w: openresponses.ResponseWriter) fails { openresponses.Disconnected } {
+    let gone = match w.output {
+        .Discard => false,
+        .Stream { stream, boxes, .. } => std.sync.Shared.with_mutex(boxes) { mut b => !b.boxes.contains(stream) },
+    }
+    if gone { fail openresponses.Disconnected {} }
+}
+
+/// Adds `delta` to the open item's text, and answers the item's id.
+priv fn add_text(mut w: openresponses.ResponseWriter, delta: str) -> str {
+    let open = std.mem.replace(mut w.open, OpenItem.None)
+    let (id, next) = match move open {
+        .None => ("", OpenItem.None),
+        .Message { id, phase, text } => {
+            text.push(delta)
+            (id.clone(), OpenItem.Message { id, phase, text })
+        },
+        .Reasoning { id, text } => {
+            text.push(delta)
+            (id.clone(), OpenItem.Reasoning { id, text })
+        },
+    }
+    w.open = next
+    id
+}
+
+/// Unique for the place in this response. The response's own id is random.
+priv fn item_id(w: openresponses.ResponseWriter, prefix: str) -> str {
+    let hex = w.response.id[5..w.response.id.len()]
+    "${prefix}_${hex}_${w.next_index}"
+}
+
+/// Finishes the item being written.
+priv fn close_item(mut w: openresponses.ResponseWriter) fails { openresponses.ApiError, openresponses.Disconnected } {
+    let open = std.mem.replace(mut w.open, OpenItem.None)
+    let output_index = w.next_index
+    match open {
+        .None => (),
+        .Message { id, phase, text } => {
+            let part = openresponses.Part.OutputText(openresponses.OutputText { text: text.clone() })
+            emit(mut w, .TextDone(openresponses.TextDone { item_id: id.clone(), output_index, text: text.clone() }))?
+            emit(mut w, .PartDone(openresponses.PartEvent { item_id: id.clone(), output_index, part: part.clone() }))?
+            emit(mut w, .ItemDone(openresponses.ItemEvent { output_index, item: .Message(openresponses.Message { id: id.clone(), content: [part], phase: phase.clone() }) }))?
+        },
+        .Reasoning { id, text } => {
+            let part = openresponses.Part.ReasoningText(openresponses.TextPart { text: text.clone() })
+            emit(mut w, .ReasoningDone(openresponses.TextDone { item_id: id.clone(), output_index, text: text.clone() }))?
+            emit(mut w, .PartDone(openresponses.PartEvent { item_id: id.clone(), output_index, part: part.clone() }))?
+            emit(mut w, .ItemDone(openresponses.ItemEvent { output_index, item: .Reasoning(openresponses.Reasoning { id: id.clone(), content: .Some([part]) }) }))?
+        },
+    }
+}
+
+/// Sends `event`, unless it is a function call that the request doesn't allow.
+priv fn emit(mut w: openresponses.ResponseWriter, move event: openresponses.Event) fails { openresponses.ApiError, openresponses.Disconnected } {
+    if event is .ItemAdded(e) | .ItemDone(e) && e.item is .FunctionCall(call) { check_allowed(w.response, call.name)? }
+    send(mut w, move event)?
+}
+
+/// Numbers `event`, takes note of what it says of the output, and sends it.
+priv fn send(mut w: openresponses.ResponseWriter, move event: openresponses.Event) fails { openresponses.Disconnected } {
+    if event is .ItemDone(e) {
+        w.done.push((e.output_index, e.item.clone()))
+        w.next_index = std.num.max(w.next_index, e.output_index + 1)
+    }
+    let n = w.sequence
+    w.sequence += 1
+    let sent = match w.output {
+        .Discard => true,
+        .Stream { stream, format, boxes } => {
+            let e = numbered(event, n)
+            put_box(boxes, stream, match format {
+                .Sse => sse_text(e),
+                .Json => std.json.encode(e),
+            })
+        },
+    }
+    if !sent { fail openresponses.Disconnected {} }
+}
+
+/// `e` as one server-sent event.
+priv fn sse_text(e: openresponses.Event) -> str {
+    // JSON text has no line breaks. A name may only be one line.
+    "event: ${e.name().replace("\n", " ").replace("\r", " ")}\ndata: ${std.json.encode(e)}\n\n"
+}
+
+/// The specification has the server hold a model to `tool_choice`: a call of a function that it
+/// rules out fails the response.
+priv fn check_allowed(r: openresponses.Response, name: str) fails { openresponses.ApiError } {
+    let allowed = match r.tool_choice {
+        .Some(.Mode(mode)) => mode != openresponses.ToolMode.None,
+        .Some(.Function(f)) => f.name == name,
+        .Some(.Allowed(a)) => a.mode != openresponses.ToolMode.None && a.tools.contains(openresponses.AllowedTool.Function(openresponses.FunctionName { name: name.clone() })),
+        .Some(.Other(_)) | .None => true,
+    }
+    if !allowed { fail openresponses.ApiError.model("the model called '${name}', which tool_choice doesn't allow") }
+}
+
+/// Answers `turn` from the server `client` talks to: a proxy's `Responder.respond`. The whole
+/// conversation goes with every request and the other server is asked to store nothing, so a
+/// client may keep using `previous_response_id` here whatever the other server does. A
+/// reasoning model there keeps its reasoning only if requests `include`
+/// `ReasoningEncryptedContent`.
+pub fn openresponses.relay(client: openresponses.Client, turn: openresponses.Turn, mut w: openresponses.ResponseWriter) -> openresponses.Finish needs { openresponses.ClientIo } fails { openresponses.ApiError, openresponses.Disconnected } {
+    let items: Vec<openresponses.InputItem> = []
+    for item in turn.input {
+        // Reasoning without its encrypted content is only a name for something not stored.
+        if item is .Reasoning(r) && r.encrypted_content.is_none() { continue }
+        items.push(item.clone())
+    }
+    let req = openresponses.Request { model: .Some(turn.model.clone()), input: openresponses.Input { items }, previous_response_id: .None, store: .Some(false), ..turn.request.clone() }
+    let s = client.stream(req) catch { e => fail upstream_error(e) }
+    defer openresponses.ResponseStream.close(move s)
+    relay_events(mut s, mut w)?
+}
+
+/// Sends the output events of `s` through `w`, up to the response's end.
+priv fn relay_events(mut s: openresponses.ResponseStream, mut w: openresponses.ResponseWriter) -> openresponses.Finish needs { openresponses.ClientIo } fails { openresponses.ApiError, openresponses.Disconnected } {
+    loop {
+        let got = s.next() catch { e => fail upstream_error(e) }
+        let .Some(event) = got else { fail bad_gateway("the upstream response has no end") }
+        match event {
+            .Completed(e) => return .Completed { usage: e.response.usage },
+            .Incomplete(e) => {
+                let reason = match e.response.incomplete_details {
+                    .Some(d) => d.reason.clone(),
+                    .None => "unknown",
+                }
+                return .Incomplete { reason, usage: e.response.usage }
+            },
+            .Failed(e) => {
+                let failed = openresponses.ApiError.model("the upstream response failed")
+                if e.response.error is .Some(error) {
+                    failed.error.code = .Some(error.code.clone())
+                    failed.error.message = error.message.clone()
+                }
+                fail failed
+            },
+            .Error(e) => fail openresponses.ApiError { status: e.status ?? 500, error: e.error.clone() },
+            _ => w.event(event)?,
+        }
+    }
+}
+
+priv fn bad_gateway(message: str) -> openresponses.ApiError {
+    openresponses.ApiError { status: 502, error: openresponses.ErrorBody { kind: .Some(.Server), message: message.clone() } }
+}
+
+/// What the client of a proxy is told of a failure upstream. A refusal of the proxy's own
+/// credentials isn't the client's doing.
+priv fn upstream_error(e: openresponses.ClientError) -> openresponses.ApiError {
+    match e {
+        .Refused { kind: .Unauthenticated | .Forbidden, .. } => bad_gateway("the upstream server refused this server's credentials"),
+        .Refused { error, .. } => error.clone(),
+        .Transport { .. } => bad_gateway("the upstream server can't be reached"),
+        .Protocol { .. } => bad_gateway("the upstream server's answer isn't valid"),
+    }
+}
+
+/// The response as it began.
+priv fn snapshot(w: openresponses.ResponseWriter) -> openresponses.Response { w.response.clone() }
+
+/// The response with the output written so far, ended with `status`.
+priv fn finished(w: openresponses.ResponseWriter, status: openresponses.ResponseStatus) -> openresponses.Response {
+    let items = w.done.clone()
+    items.sort_by { a, b => a.0.cmp(b.0) }
+    let response = w.response.clone()
+    response.status = status.clone()
+    response.output = [item.clone() for (_, item) in items]
+    response
+}
+
+/// Compacts `turn` on the server `client` talks to: a proxy's `Responder.compact`.
+pub fn openresponses.relay_compact(client: openresponses.Client, turn: openresponses.CompactTurn) -> openresponses.Compacted needs { openresponses.ClientIo } fails { openresponses.ApiError } {
+    let req = openresponses.CompactRequest { input: openresponses.Input { items: turn.input.clone() }, previous_response_id: .None, ..turn.request.clone() }
+    let done = client.compact(req) catch { e => fail upstream_error(e) }
+    for item in done.output {
+        if item is .Compaction(c) { return openresponses.Compacted { encrypted_content: c.encrypted_content.clone(), usage: done.usage } }
+    }
+    fail bad_gateway("the upstream answer has no compaction")
+}

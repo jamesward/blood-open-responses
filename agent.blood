@@ -1,0 +1,53 @@
+/// The loop that lets a model use functions: ask, call what it asks for, ask again with the
+/// answers, until it calls no more.
+namespace openresponses
+
+/// The program's functions. What they are and take is in the request's `tools`.
+pub service openresponses.Functions {
+    /// Calls `name` with `arguments`, JSON text the model wrote: decode it, don't trust it. The
+    /// model is told of a failure, and may try again.
+    fn call(name: str, arguments: str) -> str from {} fails { openresponses.FunctionFailed };
+}
+
+/// Why a function has no answer, in words for the model.
+pub struct openresponses.FunctionFailed { pub message: str }
+
+/// How a run ended.
+pub struct openresponses.Run {
+    /// The last response.
+    pub response: openresponses.Response
+    /// The whole conversation, to go on from: the request's input, and every response's output
+    /// and function's answer since.
+    pub transcript: openresponses.Input
+    /// How many responses it took.
+    pub turns: u64
+}
+
+/// The model still called functions after `limit` responses.
+@derive(Eq, Show, Copy)
+pub struct openresponses.TooManyTurns { pub limit: u64 }
+
+/// Asks for a response to `req`, calls the functions the model asks for in order, and repeats with
+/// their answers, for at most `max_turns` responses. A `tool_choice` that forces a call holds for
+/// the first response only, or the loop couldn't end.
+///
+/// Each request carries the conversation so far, so it works with `store: false`, where a
+/// reasoning model needs `include: [.ReasoningEncryptedContent]` to keep its reasoning.
+pub fn openresponses.run(req: openresponses.Request, max_turns: u64 = 10) -> openresponses.Run needs { openresponses.Api, openresponses.Functions } fails { openresponses.ClientError, openresponses.TooManyTurns } {
+    let next = req.clone()
+    for turn in 1..max_turns + 1 {
+        let response = openresponses.Api.create(next)?
+        next.input.items.append_move(response.to_input())
+        // A response cut short may hold a call whose arguments aren't whole.
+        let calls = if response.status is .Completed { response.function_calls() } else { [] }
+        if calls.is_empty() { return openresponses.Run { response, transcript: next.input, turns: turn } }
+        for call in calls {
+            let answer = openresponses.Functions.call(call.name, call.arguments) catch {
+                openresponses.FunctionFailed { message } => "Error: ${message}",
+            }
+            next.input.items.push(openresponses.InputItem.function_output(call.call_id, answer))
+        }
+        if !(next.tool_choice is .Some(.Allowed(_))) { next.tool_choice = .None }
+    }
+    fail openresponses.TooManyTurns { limit: max_turns }
+}

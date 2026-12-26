@@ -1,0 +1,313 @@
+/// The streaming events, which SSE and WebSocket responses share.
+namespace openresponses
+
+/// The response as it stands.
+@derive(std.Json, Eq)
+pub struct openresponses.ResponseEvent {
+    pub sequence_number: u64 = 0
+    pub response: openresponses.Response
+}
+
+/// An output item, just started or finished.
+@derive(std.Json, Eq)
+pub struct openresponses.ItemEvent {
+    pub sequence_number: u64 = 0
+    pub output_index: u64 = 0
+    pub item: openresponses.Item
+}
+
+/// A content part, just started or finished.
+@derive(std.Json, Eq)
+pub struct openresponses.PartEvent {
+    pub sequence_number: u64 = 0
+    pub item_id: str = ""
+    pub output_index: u64 = 0
+    pub content_index: u64 = 0
+    pub part: openresponses.Part
+}
+
+/// A part of a reasoning summary, just started or finished.
+@derive(std.Json, Eq)
+pub struct openresponses.SummaryPartEvent {
+    pub sequence_number: u64 = 0
+    pub item_id: str = ""
+    pub output_index: u64 = 0
+    pub summary_index: u64 = 0
+    pub part: openresponses.Part
+}
+
+/// More text of a content part.
+@derive(std.Json, Eq)
+pub struct openresponses.TextDelta {
+    pub sequence_number: u64 = 0
+    pub item_id: str = ""
+    pub output_index: u64 = 0
+    pub content_index: u64 = 0
+    pub delta: str
+    @std.Json(omit_empty) pub logprobs: Option<Vec<openresponses.Logprob>> = .None
+    @std.Json(omit_empty) pub obfuscation: Option<str> = .None
+}
+
+/// A content part's whole text.
+@derive(std.Json, Eq)
+pub struct openresponses.TextDone {
+    pub sequence_number: u64 = 0
+    pub item_id: str = ""
+    pub output_index: u64 = 0
+    pub content_index: u64 = 0
+    pub text: str
+    @std.Json(omit_empty) pub logprobs: Option<Vec<openresponses.Logprob>> = .None
+}
+
+/// A refusal's whole text.
+@derive(std.Json, Eq)
+pub struct openresponses.RefusalDone {
+    pub sequence_number: u64 = 0
+    pub item_id: str = ""
+    pub output_index: u64 = 0
+    pub content_index: u64 = 0
+    pub refusal: str
+}
+
+/// More text of a reasoning summary part.
+@derive(std.Json, Eq)
+pub struct openresponses.SummaryDelta {
+    pub sequence_number: u64 = 0
+    pub item_id: str = ""
+    pub output_index: u64 = 0
+    pub summary_index: u64 = 0
+    pub delta: str
+    @std.Json(omit_empty) pub obfuscation: Option<str> = .None
+}
+
+/// A reasoning summary part's whole text.
+@derive(std.Json, Eq)
+pub struct openresponses.SummaryDone {
+    pub sequence_number: u64 = 0
+    pub item_id: str = ""
+    pub output_index: u64 = 0
+    pub summary_index: u64 = 0
+    pub text: str
+}
+
+/// A new annotation on output text.
+@derive(std.Json, Eq)
+pub struct openresponses.AnnotationAdded {
+    pub sequence_number: u64 = 0
+    pub item_id: str = ""
+    pub output_index: u64 = 0
+    pub content_index: u64 = 0
+    pub annotation_index: u64 = 0
+    pub annotation: Option<openresponses.Annotation>
+}
+
+/// More of a function call's arguments.
+@derive(std.Json, Eq)
+pub struct openresponses.ArgumentsDelta {
+    pub sequence_number: u64 = 0
+    pub item_id: str = ""
+    pub output_index: u64 = 0
+    pub delta: str
+    @std.Json(omit_empty) pub obfuscation: Option<str> = .None
+}
+
+/// A function call's whole arguments, JSON text.
+@derive(std.Json, Eq)
+pub struct openresponses.ArgumentsDone {
+    pub sequence_number: u64 = 0
+    pub item_id: str = ""
+    pub output_index: u64 = 0
+    pub arguments: str
+}
+
+/// An error. On SSE a `response.failed` follows; on a WebSocket it ends the turn, and `status` is set.
+@derive(std.Json, Eq)
+pub struct openresponses.ErrorEvent {
+    pub sequence_number: u64 = 0
+    @std.Json(omit_empty) pub status: Option<u16> = .None
+    pub error: openresponses.ErrorBody
+}
+
+/// One streaming event.
+@derive(Eq)
+pub enum openresponses.Event {
+    Created(openresponses.ResponseEvent)
+    Queued(openresponses.ResponseEvent)
+    InProgress(openresponses.ResponseEvent)
+    Completed(openresponses.ResponseEvent)
+    Failed(openresponses.ResponseEvent)
+    Incomplete(openresponses.ResponseEvent)
+    ItemAdded(openresponses.ItemEvent)
+    ItemDone(openresponses.ItemEvent)
+    PartAdded(openresponses.PartEvent)
+    PartDone(openresponses.PartEvent)
+    TextDelta(openresponses.TextDelta)
+    TextDone(openresponses.TextDone)
+    AnnotationAdded(openresponses.AnnotationAdded)
+    RefusalDelta(openresponses.TextDelta)
+    RefusalDone(openresponses.RefusalDone)
+    ReasoningDelta(openresponses.TextDelta)
+    ReasoningDone(openresponses.TextDone)
+    SummaryPartAdded(openresponses.SummaryPartEvent)
+    SummaryPartDone(openresponses.SummaryPartEvent)
+    SummaryDelta(openresponses.SummaryDelta)
+    SummaryDone(openresponses.SummaryDone)
+    ArgumentsDelta(openresponses.ArgumentsDelta)
+    ArgumentsDone(openresponses.ArgumentsDone)
+    Error(openresponses.ErrorEvent)
+    /// A type this library doesn't know, as sent.
+    Other(std.json.Value)
+}
+
+impl std.Json for openresponses.Event {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Created(m) => put_tagged(mut out, mut at, "response.created", m),
+            .Queued(m) => put_tagged(mut out, mut at, "response.queued", m),
+            .InProgress(m) => put_tagged(mut out, mut at, "response.in_progress", m),
+            .Completed(m) => put_tagged(mut out, mut at, "response.completed", m),
+            .Failed(m) => put_tagged(mut out, mut at, "response.failed", m),
+            .Incomplete(m) => put_tagged(mut out, mut at, "response.incomplete", m),
+            .ItemAdded(m) => put_tagged(mut out, mut at, "response.output_item.added", m),
+            .ItemDone(m) => put_tagged(mut out, mut at, "response.output_item.done", m),
+            .PartAdded(m) => put_tagged(mut out, mut at, "response.content_part.added", m),
+            .PartDone(m) => put_tagged(mut out, mut at, "response.content_part.done", m),
+            .TextDelta(m) => put_tagged(mut out, mut at, "response.output_text.delta", m),
+            .TextDone(m) => put_tagged(mut out, mut at, "response.output_text.done", m),
+            .AnnotationAdded(m) => put_tagged(mut out, mut at, "response.output_text.annotation.added", m),
+            .RefusalDelta(m) => put_tagged(mut out, mut at, "response.refusal.delta", m),
+            .RefusalDone(m) => put_tagged(mut out, mut at, "response.refusal.done", m),
+            .ReasoningDelta(m) => put_tagged(mut out, mut at, "response.reasoning.delta", m),
+            .ReasoningDone(m) => put_tagged(mut out, mut at, "response.reasoning.done", m),
+            .SummaryPartAdded(m) => put_tagged(mut out, mut at, "response.reasoning_summary_part.added", m),
+            .SummaryPartDone(m) => put_tagged(mut out, mut at, "response.reasoning_summary_part.done", m),
+            .SummaryDelta(m) => put_tagged(mut out, mut at, "response.reasoning_summary_text.delta", m),
+            .SummaryDone(m) => put_tagged(mut out, mut at, "response.reasoning_summary_text.done", m),
+            .ArgumentsDelta(m) => put_tagged(mut out, mut at, "response.function_call_arguments.delta", m),
+            .ArgumentsDone(m) => put_tagged(mut out, mut at, "response.function_call_arguments.done", m),
+            .Error(m) => put_tagged(mut out, mut at, "error", m),
+            .Other(raw) => std.Json.to_json(raw, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.Event fails { std.json.Bad } {
+        std.Json.from_json_at<openresponses.Event>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.Event fails { std.json.Bad } {
+        match peek_tag(bytes, at, depth)?.kind ?? "" {
+            "response.created" => .Created(std.Json.from_json_at<openresponses.ResponseEvent>(bytes, mut at, depth)?),
+            "response.queued" => .Queued(std.Json.from_json_at<openresponses.ResponseEvent>(bytes, mut at, depth)?),
+            "response.in_progress" => .InProgress(std.Json.from_json_at<openresponses.ResponseEvent>(bytes, mut at, depth)?),
+            "response.completed" => .Completed(std.Json.from_json_at<openresponses.ResponseEvent>(bytes, mut at, depth)?),
+            "response.failed" => .Failed(std.Json.from_json_at<openresponses.ResponseEvent>(bytes, mut at, depth)?),
+            "response.incomplete" => .Incomplete(std.Json.from_json_at<openresponses.ResponseEvent>(bytes, mut at, depth)?),
+            "response.output_item.added" => .ItemAdded(std.Json.from_json_at<openresponses.ItemEvent>(bytes, mut at, depth)?),
+            "response.output_item.done" => .ItemDone(std.Json.from_json_at<openresponses.ItemEvent>(bytes, mut at, depth)?),
+            "response.content_part.added" => .PartAdded(std.Json.from_json_at<openresponses.PartEvent>(bytes, mut at, depth)?),
+            "response.content_part.done" => .PartDone(std.Json.from_json_at<openresponses.PartEvent>(bytes, mut at, depth)?),
+            "response.output_text.delta" => .TextDelta(std.Json.from_json_at<openresponses.TextDelta>(bytes, mut at, depth)?),
+            "response.output_text.done" => .TextDone(std.Json.from_json_at<openresponses.TextDone>(bytes, mut at, depth)?),
+            "response.output_text.annotation.added" => .AnnotationAdded(std.Json.from_json_at<openresponses.AnnotationAdded>(bytes, mut at, depth)?),
+            "response.refusal.delta" => .RefusalDelta(std.Json.from_json_at<openresponses.TextDelta>(bytes, mut at, depth)?),
+            "response.refusal.done" => .RefusalDone(std.Json.from_json_at<openresponses.RefusalDone>(bytes, mut at, depth)?),
+            "response.reasoning.delta" | "response.reasoning_text.delta" => .ReasoningDelta(std.Json.from_json_at<openresponses.TextDelta>(bytes, mut at, depth)?),
+            "response.reasoning.done" | "response.reasoning_text.done" => .ReasoningDone(std.Json.from_json_at<openresponses.TextDone>(bytes, mut at, depth)?),
+            "response.reasoning_summary_part.added" => .SummaryPartAdded(std.Json.from_json_at<openresponses.SummaryPartEvent>(bytes, mut at, depth)?),
+            "response.reasoning_summary_part.done" => .SummaryPartDone(std.Json.from_json_at<openresponses.SummaryPartEvent>(bytes, mut at, depth)?),
+            "response.reasoning_summary_text.delta" => .SummaryDelta(std.Json.from_json_at<openresponses.SummaryDelta>(bytes, mut at, depth)?),
+            "response.reasoning_summary_text.done" => .SummaryDone(std.Json.from_json_at<openresponses.SummaryDone>(bytes, mut at, depth)?),
+            "response.function_call_arguments.delta" => .ArgumentsDelta(std.Json.from_json_at<openresponses.ArgumentsDelta>(bytes, mut at, depth)?),
+            "response.function_call_arguments.done" => .ArgumentsDone(std.Json.from_json_at<openresponses.ArgumentsDone>(bytes, mut at, depth)?),
+            "error" => .Error(read_error_event(bytes, mut at, depth)?),
+            _ => .Other(std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?),
+        }
+    }
+    fn absent() -> openresponses.Event fails { std.json.Bad } { fail missing_object() }
+}
+
+/// The event's name, its `type` on the wire.
+pub fn openresponses.Event.name(e: openresponses.Event) -> str {
+    match e {
+        .Created(_) => "response.created",
+        .Queued(_) => "response.queued",
+        .InProgress(_) => "response.in_progress",
+        .Completed(_) => "response.completed",
+        .Failed(_) => "response.failed",
+        .Incomplete(_) => "response.incomplete",
+        .ItemAdded(_) => "response.output_item.added",
+        .ItemDone(_) => "response.output_item.done",
+        .PartAdded(_) => "response.content_part.added",
+        .PartDone(_) => "response.content_part.done",
+        .TextDelta(_) => "response.output_text.delta",
+        .TextDone(_) => "response.output_text.done",
+        .AnnotationAdded(_) => "response.output_text.annotation.added",
+        .RefusalDelta(_) => "response.refusal.delta",
+        .RefusalDone(_) => "response.refusal.done",
+        .ReasoningDelta(_) => "response.reasoning.delta",
+        .ReasoningDone(_) => "response.reasoning.done",
+        .SummaryPartAdded(_) => "response.reasoning_summary_part.added",
+        .SummaryPartDone(_) => "response.reasoning_summary_part.done",
+        .SummaryDelta(_) => "response.reasoning_summary_text.delta",
+        .SummaryDone(_) => "response.reasoning_summary_text.done",
+        .ArgumentsDelta(_) => "response.function_call_arguments.delta",
+        .ArgumentsDone(_) => "response.function_call_arguments.done",
+        .Error(_) => "error",
+        .Other(raw) => (raw.get_view("type") ?? std.json.Value.Null).as_str() ?? "",
+    }
+}
+
+/// The response, when `e` is an event that ends the stream.
+pub fn openresponses.Event.terminal(e: openresponses.Event) -> Option<openresponses.Response> {
+    match e {
+        .Completed(r) | .Failed(r) | .Incomplete(r) => .Some(r.response.clone()),
+        _ => .None,
+    }
+}
+
+/// `e` numbered `n`.
+priv fn numbered(move e: openresponses.Event, n: u64) -> openresponses.Event {
+    match move e {
+        .Created(x) => .Created(openresponses.ResponseEvent { sequence_number: n, ..x }),
+        .Queued(x) => .Queued(openresponses.ResponseEvent { sequence_number: n, ..x }),
+        .InProgress(x) => .InProgress(openresponses.ResponseEvent { sequence_number: n, ..x }),
+        .Completed(x) => .Completed(openresponses.ResponseEvent { sequence_number: n, ..x }),
+        .Failed(x) => .Failed(openresponses.ResponseEvent { sequence_number: n, ..x }),
+        .Incomplete(x) => .Incomplete(openresponses.ResponseEvent { sequence_number: n, ..x }),
+        .ItemAdded(x) => .ItemAdded(openresponses.ItemEvent { sequence_number: n, ..x }),
+        .ItemDone(x) => .ItemDone(openresponses.ItemEvent { sequence_number: n, ..x }),
+        .PartAdded(x) => .PartAdded(openresponses.PartEvent { sequence_number: n, ..x }),
+        .PartDone(x) => .PartDone(openresponses.PartEvent { sequence_number: n, ..x }),
+        .TextDelta(x) => .TextDelta(openresponses.TextDelta { sequence_number: n, ..x }),
+        .TextDone(x) => .TextDone(openresponses.TextDone { sequence_number: n, ..x }),
+        .AnnotationAdded(x) => .AnnotationAdded(openresponses.AnnotationAdded { sequence_number: n, ..x }),
+        .RefusalDelta(x) => .RefusalDelta(openresponses.TextDelta { sequence_number: n, ..x }),
+        .RefusalDone(x) => .RefusalDone(openresponses.RefusalDone { sequence_number: n, ..x }),
+        .ReasoningDelta(x) => .ReasoningDelta(openresponses.TextDelta { sequence_number: n, ..x }),
+        .ReasoningDone(x) => .ReasoningDone(openresponses.TextDone { sequence_number: n, ..x }),
+        .SummaryPartAdded(x) => .SummaryPartAdded(openresponses.SummaryPartEvent { sequence_number: n, ..x }),
+        .SummaryPartDone(x) => .SummaryPartDone(openresponses.SummaryPartEvent { sequence_number: n, ..x }),
+        .SummaryDelta(x) => .SummaryDelta(openresponses.SummaryDelta { sequence_number: n, ..x }),
+        .SummaryDone(x) => .SummaryDone(openresponses.SummaryDone { sequence_number: n, ..x }),
+        .ArgumentsDelta(x) => .ArgumentsDelta(openresponses.ArgumentsDelta { sequence_number: n, ..x }),
+        .ArgumentsDone(x) => .ArgumentsDone(openresponses.ArgumentsDone { sequence_number: n, ..x }),
+        .Error(x) => .Error(openresponses.ErrorEvent { sequence_number: n, ..x }),
+        .Other(raw) => .Other(raw),
+    }
+}
+
+/// An error event whose error is an object of its own, as the specification has it, or whose
+/// fields stand beside `type`, as OpenAI sends it.
+@derive(std.Json)
+priv struct AnyError {
+    sequence_number: Option<u64>
+    status: Option<u16>
+    error: Option<openresponses.ErrorBody>
+    code: Option<str>
+    message: Option<str>
+    param: Option<str>
+}
+
+priv fn read_error_event(bytes: [u8], mut at: u64, depth: u64) -> openresponses.ErrorEvent fails { std.json.Bad } {
+    let raw = std.Json.from_json_at<AnyError>(bytes, mut at, depth)?
+    let error = raw.error ?? openresponses.ErrorBody { kind: .None, code: raw.code.clone(), message: raw.message ?? "", param: raw.param.clone() }
+    openresponses.ErrorEvent { sequence_number: raw.sequence_number ?? 0, status: raw.status, error }
+}

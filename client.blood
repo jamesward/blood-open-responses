@@ -1,0 +1,285 @@
+/// A client of Open Responses servers: `Client.create`, `Client.stream`, `Client.compact` and
+/// `Client.retrieve`. `Api` is the same without the network in its types, for code that wants to
+/// be tested without one. `mantle.blood` makes a `Client` for Amazon Bedrock.
+namespace openresponses
+
+/// A secret, which prints as `<redacted>`.
+@derive(Eq)
+pub struct openresponses.Secret {
+    priv text: str
+}
+
+pub fn openresponses.Secret.new(text: str) -> openresponses.Secret { openresponses.Secret { text: text.clone() } }
+
+/// The secret itself.
+pub fn openresponses.Secret.reveal(s: openresponses.Secret) -> str { s.text.clone() }
+
+impl std.Show for openresponses.Secret {
+    fn show(_x: Self, mut s: str) { s.push("<redacted>") }
+}
+
+/// Where a server is, and how to talk to it.
+pub struct openresponses.Client {
+    /// The API's base, without a last slash: `https://api.example.com/v1`. `http:` works too, for a
+    /// server nearby.
+    pub base_url: str
+    /// Sent as a bearer token.
+    pub api_key: Option<openresponses.Secret> = .None
+    /// More headers for every request.
+    pub headers: Vec<(str, str)> = []
+    pub connect_ms: u64 = 10_000
+    /// How long to wait for a response to begin. Without streaming that's when it is finished.
+    pub response_ms: u64 = 600_000
+    /// The longest silence in the middle of a response.
+    pub idle_ms: u64 = 120_000
+    /// The largest response read.
+    pub max_body: u64 = 67_108_864
+}
+
+/// Shows the headers' names only: their values may be secret.
+impl std.Show for openresponses.Client {
+    fn show(x: Self, mut s: str) {
+        let names = std.text.join([name.clone() for (name, _) in x.headers], ", ")
+        let key = if x.api_key.is_some() { "<redacted>" } else { "none" }
+        s.push("Client(${x.base_url}, api key: ${key}, headers: [${names}])")
+    }
+}
+
+/// Which kind of refusal a server's error is, from its HTTP status.
+@derive(Eq, Show, Copy)
+pub enum openresponses.RefusalKind {
+    /// `400`, `422` and any `4xx` not below.
+    Invalid
+    /// `401`: the API key is missing or wrong.
+    Unauthenticated
+    /// `403`
+    Forbidden
+    /// `404`
+    NotFound
+    /// `429`
+    Throttled
+    /// `503` and `529`
+    Unavailable
+    /// `408` and `504`: the model or a gateway took too long.
+    TimedOut
+    /// `500` and any other status.
+    Server
+}
+
+/// The kind of refusal HTTP `status` stands for.
+pub fn openresponses.RefusalKind.of(status: u16) -> openresponses.RefusalKind {
+    match status {
+        401 => .Unauthenticated,
+        403 => .Forbidden,
+        404 => .NotFound,
+        408 | 504 => .TimedOut,
+        429 => .Throttled,
+        503 | 529 => .Unavailable,
+        s if s >= 400 && s < 500 => .Invalid,
+        _ => .Server,
+    }
+}
+
+/// Why a request got no response.
+@derive(Eq)
+pub enum openresponses.ClientError {
+    /// The server refused the request.
+    Refused { kind: openresponses.RefusalKind, error: openresponses.ApiError }
+    /// The server couldn't be reached, or the connection broke.
+    Transport { detail: str }
+    /// The server's answer isn't one the protocol allows.
+    Protocol { detail: str }
+}
+
+impl std.Show for openresponses.ClientError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Refused { error, .. } => s.push("${error}"),
+            .Transport { detail } => s.push("transport: ${detail}"),
+            .Protocol { detail } => s.push("protocol: ${detail}"),
+        }
+    }
+}
+
+/// Whether the same request may succeed later. After a `Transport` error the server may have
+/// processed the request already.
+pub fn openresponses.ClientError.transient(e: openresponses.ClientError) -> bool {
+    match e {
+        .Refused { kind, .. } => kind is .Throttled | .Unavailable | .TimedOut | .Server,
+        .Transport { .. } => true,
+        .Protocol { .. } => false,
+    }
+}
+
+/// What a client's calls need. Provide `http.DnsLookup`, and `http.tls.Live` for `https:` or
+/// `http.TlsNone` without.
+pub bundle openresponses.ClientIo = { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+/// Asks for a response and waits for all of it.
+pub fn openresponses.Client.create(c: openresponses.Client, req: openresponses.Request) -> openresponses.Response needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    decode_body<openresponses.Response>(exchange(c, post_request(c, "/responses", std.json.encode(req), "application/json")?)?)?
+}
+
+/// Compacts a conversation: the answer's `output` stands for it in the next request's input.
+pub fn openresponses.Client.compact(c: openresponses.Client, req: openresponses.CompactRequest) -> openresponses.CompactedResponse needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    decode_body<openresponses.CompactedResponse>(exchange(c, post_request(c, "/responses/compact", std.json.encode(req), "application/json")?)?)?
+}
+
+/// The stored response `id`. Not part of Open Responses, but OpenAI's API and Amazon Bedrock have it.
+pub fn openresponses.Client.retrieve(c: openresponses.Client, id: str) -> openresponses.Response needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    if id.is_empty() || !is_id(id) { fail openresponses.ClientError.Protocol { detail: "not a response id: ${id}" } }
+    let req = with_headers(c, http.ClientRequest.get("${c.base_url}/responses/${id}"), "application/json")?
+    decode_body<openresponses.Response>(exchange(c, req)?)?
+}
+
+/// Whether `id` can stand in a URL path as it is.
+priv fn is_id(id: str) -> bool {
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+/// A response arriving event by event. `close` it when done, finished or not.
+pub linear struct openresponses.ResponseStream {
+    priv http: http.HttpStream
+    priv parser: http.SseParser
+    priv ended: bool
+}
+
+@derive(std.Json)
+priv struct StreamingRequest {
+    @std.Json(flatten) request: openresponses.Request
+    stream: bool
+}
+
+/// Asks for a response, streamed.
+pub fn openresponses.Client.stream(c: openresponses.Client, req: openresponses.Request) -> openresponses.ResponseStream needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    let body = std.json.encode(StreamingRequest { request: req.clone(), stream: true })
+    let s = open(c, post_request(c, "/responses", body, "text/event-stream")?)?
+    let kind = (s.header("content-type") ?? "").lower()
+    if s.is_ok() && kind.starts_with("text/event-stream") {
+        return openresponses.ResponseStream { http: s, parser: http.SseParser.new(), ended: false }
+    }
+    let read = try read_all(mut s)
+    let status = s.status()
+    http.HttpStream.close(move s)
+    match move read {
+        .Err(e) => fail e,
+        .Ok(text) => {
+            if status >= 200 && status < 300 { fail openresponses.ClientError.Protocol { detail: "asked for an event stream, got ${kind}" } }
+            fail refused(status, text)
+        },
+    }
+}
+
+/// The next event, or `None` after the response's last. Fails `Protocol` when the stream stops
+/// before the response has ended.
+pub fn openresponses.ResponseStream.next(mut s: openresponses.ResponseStream) -> Option<openresponses.Event> needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    if s.ended { return .None }
+    loop {
+        let got = s.http.next_sse(mut s.parser) catch {
+            e => fail openresponses.ClientError.Transport { detail: std.text.show(e) },
+        }
+        let .Some(event) = got else { fail openresponses.ClientError.Protocol { detail: "the stream ended before the response did" } }
+        if event.data.is_empty() { continue }
+        if event.data == "[DONE]" { fail openresponses.ClientError.Protocol { detail: "[DONE] came before the response ended" } }
+        let decoded = decode_event(event.data)?
+        if decoded.terminal().is_some() { s.ended = true }
+        return .Some(decoded)
+    }
+}
+
+/// Closes the connection, which also tells the server to stop if it hasn't finished.
+pub fn openresponses.ResponseStream.close(move s: openresponses.ResponseStream) needs { http.Tls, std.sys.Net, std.sys.Poll } {
+    let openresponses.ResponseStream { http: stream, .. } = move s
+    http.HttpStream.close(move stream)
+}
+
+priv fn decode_event(text: str) -> openresponses.Event fails { openresponses.ClientError } {
+    std.json.decode<openresponses.Event>(text) catch {
+        e => fail openresponses.ClientError.Protocol { detail: "bad event: ${e.format()}: ${excerpt(text)}" },
+    }
+}
+
+/// The start of `text`, for an error message.
+priv fn excerpt(text: str) -> str {
+    if text.len() <= 500 { return text.clone() }
+    let end: u64 = 500
+    while !text.is_char_boundary(end) { end -= 1 }
+    "${text[0..end]}…"
+}
+
+priv fn post_request(c: openresponses.Client, path: str, body: str, accept: str) -> http.ClientRequest fails { openresponses.ClientError } {
+    with_headers(c, http.ClientRequest.post("${c.base_url}${path}").with_json_body(body), accept)?
+}
+
+priv fn with_headers(c: openresponses.Client, move req: http.ClientRequest, accept: str) -> http.ClientRequest fails { openresponses.ClientError } {
+    try {
+        let r = req.with_header("Accept", accept)?
+        // Every request uses its own connection.
+        r = r.with_header("Connection", "close")?
+        if c.api_key is .Some(key) { r = r.with_bearer(key.text)? }
+        for (name, value) in c.headers { r = r.with_header(name, value)? }
+        r.with_timeout(http.ClientTimeout { connect_ms: c.connect_ms, headers_ms: c.response_ms, total_ms: 0, idle_ms: c.idle_ms })
+    } catch {
+        // The error names the header, not its value.
+        e => fail openresponses.ClientError.Protocol { detail: "invalid header: ${std.text.show(e)}" },
+    }
+}
+
+priv fn open(c: openresponses.Client, req: http.ClientRequest) -> http.HttpStream needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    http.HttpStream.open(req, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(c.max_body) }) catch {
+        e => fail openresponses.ClientError.Transport { detail: std.text.show(e) },
+    }
+}
+
+priv fn read_all(mut s: http.HttpStream) -> str needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    let bytes = s.read_all_bytes() catch {
+        e => fail openresponses.ClientError.Transport { detail: std.text.show(e) },
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// The body of a successful response to `req`.
+priv fn exchange(c: openresponses.Client, req: http.ClientRequest) -> str needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    let s = open(c, req)?
+    let read = try read_all(mut s)
+    let status = s.status()
+    http.HttpStream.close(move s)
+    let text = match move read {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+    if status < 200 || status >= 300 { fail refused(status, text) }
+    text
+}
+
+priv fn decode_body<T: std.Json>(text: str) -> T fails { openresponses.ClientError } {
+    std.json.decode<T>(text) catch {
+        e => fail openresponses.ClientError.Protocol { detail: "bad response: ${e.format()}: ${excerpt(text)}" },
+    }
+}
+
+/// The error a response with `status` and `body` stands for. A body that isn't the protocol's
+/// error object, from a proxy say, becomes the message.
+priv fn refused(status: u16, body: str) -> openresponses.ClientError {
+    let error = match (try std.json.decode<ErrorEnvelope>(body)) {
+        .Ok(e) => e.error.clone(),
+        .Err(_) => openresponses.ErrorBody { message: if body.is_empty() { "no message" } else { excerpt(body) } },
+    }
+    openresponses.ClientError.Refused { kind: openresponses.RefusalKind.of(status), error: openresponses.ApiError { status, error } }
+}
+
+/// An Open Responses API, for code that shouldn't care where it is.
+pub service openresponses.Api {
+    fn create(req: openresponses.Request) -> openresponses.Response from {} fails { openresponses.ClientError };
+    fn compact(req: openresponses.CompactRequest) -> openresponses.CompactedResponse from {} fails { openresponses.ClientError };
+}
+
+/// The API `client` talks to.
+pub layer openresponses.Api.Http(client: openresponses.Client): openresponses.Api needs { openresponses.ClientIo } {
+    fn create(req: openresponses.Request) -> openresponses.Response fails { openresponses.ClientError } { client.create(req)? }
+    fn compact(req: openresponses.CompactRequest) -> openresponses.CompactedResponse fails { openresponses.ClientError } { client.compact(req)? }
+}

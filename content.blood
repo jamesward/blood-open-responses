@@ -1,0 +1,213 @@
+/// What messages are made of: text, images, files, refusals and reasoning.
+namespace openresponses
+
+/// Text.
+@derive(std.Json, Eq)
+pub struct openresponses.TextPart {
+    pub text: str
+}
+
+/// A web page the text from `start_index` to `end_index` cites.
+@derive(std.Json, Eq)
+pub struct openresponses.UrlCitation {
+    pub url: str
+    pub start_index: u64
+    pub end_index: u64
+    pub title: str = ""
+}
+
+/// A note on a span of output text.
+@derive(Eq)
+pub enum openresponses.Annotation {
+    UrlCitation(openresponses.UrlCitation)
+    /// A type this library doesn't know, as sent.
+    Other(std.json.Value)
+}
+
+impl std.Json for openresponses.Annotation {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .UrlCitation(m) => put_tagged(mut out, mut at, "url_citation", m),
+            .Other(raw) => std.Json.to_json(raw, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.Annotation fails { std.json.Bad } {
+        std.Json.from_json_at<openresponses.Annotation>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.Annotation fails { std.json.Bad } {
+        match peek_tag(bytes, at, depth)?.kind ?? "" {
+            "url_citation" => .UrlCitation(std.Json.from_json_at<openresponses.UrlCitation>(bytes, mut at, depth)?),
+            _ => .Other(std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?),
+        }
+    }
+    fn absent() -> openresponses.Annotation fails { std.json.Bad } { fail missing_object() }
+}
+
+/// An alternative the model weighed for a token.
+@derive(std.Json, Eq)
+pub struct openresponses.TopLogprob {
+    pub token: str
+    pub logprob: f64
+    pub bytes: Option<Vec<u64>>
+}
+
+/// A token of output text with its log probability.
+@derive(std.Json, Eq)
+pub struct openresponses.Logprob {
+    pub token: str
+    pub logprob: f64
+    pub bytes: Option<Vec<u64>>
+    pub top_logprobs: Vec<openresponses.TopLogprob> = []
+}
+
+/// Text the model wrote.
+@derive(std.Json, Eq)
+pub struct openresponses.OutputText {
+    pub text: str
+    pub annotations: Vec<openresponses.Annotation> = []
+    @std.Json(omit_empty) pub logprobs: Option<Vec<openresponses.Logprob>> = .None
+}
+
+/// The model's explanation of why it won't answer.
+@derive(std.Json, Eq)
+pub struct openresponses.Refusal {
+    pub refusal: str
+}
+
+/// An image: an `https:` URL, or a `data:` URL holding the image itself.
+@derive(std.Json, Eq)
+pub struct openresponses.InputImage {
+    pub image_url: Option<str>
+    pub detail: openresponses.ImageDetail = .Auto
+}
+
+/// A file: base64 `file_data`, or a `file_url`.
+@derive(std.Json, Eq)
+pub struct openresponses.InputFile {
+    @std.Json(omit_empty) pub filename: Option<str> = .None
+    @std.Json(omit_empty) pub file_data: Option<str> = .None
+    @std.Json(omit_empty) pub file_url: Option<str> = .None
+}
+
+/// A video: an `https:` URL, or a `data:` URL holding the video itself.
+@derive(std.Json, Eq)
+pub struct openresponses.InputVideo {
+    pub video_url: str
+}
+
+/// A part of what a user message or a tool's output holds.
+@derive(Eq)
+pub enum openresponses.InputPart {
+    Text(openresponses.TextPart)
+    Image(openresponses.InputImage)
+    File(openresponses.InputFile)
+    Video(openresponses.InputVideo)
+    /// A type this library doesn't know, as sent.
+    Other(std.json.Value)
+}
+
+impl std.Json for openresponses.InputPart {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Text(m) => put_tagged(mut out, mut at, "input_text", m),
+            .Image(m) => put_tagged(mut out, mut at, "input_image", m),
+            .File(m) => put_tagged(mut out, mut at, "input_file", m),
+            .Video(m) => put_tagged(mut out, mut at, "input_video", m),
+            .Other(raw) => std.Json.to_json(raw, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.InputPart fails { std.json.Bad } {
+        std.Json.from_json_at<openresponses.InputPart>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.InputPart fails { std.json.Bad } {
+        match peek_tag(bytes, at, depth)?.kind ?? "" {
+            "input_text" => .Text(std.Json.from_json_at<openresponses.TextPart>(bytes, mut at, depth)?),
+            "input_image" => .Image(std.Json.from_json_at<openresponses.InputImage>(bytes, mut at, depth)?),
+            "input_file" => .File(std.Json.from_json_at<openresponses.InputFile>(bytes, mut at, depth)?),
+            "input_video" => .Video(std.Json.from_json_at<openresponses.InputVideo>(bytes, mut at, depth)?),
+            _ => .Other(std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?),
+        }
+    }
+    fn absent() -> openresponses.InputPart fails { std.json.Bad } { fail missing_object() }
+}
+
+/// A part of an earlier assistant message.
+@derive(Eq)
+pub enum openresponses.AssistantPart {
+    Text(openresponses.OutputText)
+    Refusal(openresponses.Refusal)
+    /// A type this library doesn't know, as sent.
+    Other(std.json.Value)
+}
+
+impl std.Json for openresponses.AssistantPart {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Text(m) => put_tagged(mut out, mut at, "output_text", m),
+            .Refusal(m) => put_tagged(mut out, mut at, "refusal", m),
+            .Other(raw) => std.Json.to_json(raw, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.AssistantPart fails { std.json.Bad } {
+        std.Json.from_json_at<openresponses.AssistantPart>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.AssistantPart fails { std.json.Bad } {
+        match peek_tag(bytes, at, depth)?.kind ?? "" {
+            "output_text" => .Text(std.Json.from_json_at<openresponses.OutputText>(bytes, mut at, depth)?),
+            "refusal" => .Refusal(std.Json.from_json_at<openresponses.Refusal>(bytes, mut at, depth)?),
+            _ => .Other(std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?),
+        }
+    }
+    fn absent() -> openresponses.AssistantPart fails { std.json.Bad } { fail missing_object() }
+}
+
+/// A part of an item the server returns.
+@derive(Eq)
+pub enum openresponses.Part {
+    OutputText(openresponses.OutputText)
+    Refusal(openresponses.Refusal)
+    ReasoningText(openresponses.TextPart)
+    SummaryText(openresponses.TextPart)
+    InputText(openresponses.TextPart)
+    Text(openresponses.TextPart)
+    InputImage(openresponses.InputImage)
+    InputFile(openresponses.InputFile)
+    InputVideo(openresponses.InputVideo)
+    /// A type this library doesn't know, as sent.
+    Other(std.json.Value)
+}
+
+impl std.Json for openresponses.Part {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .OutputText(m) => put_tagged(mut out, mut at, "output_text", m),
+            .Refusal(m) => put_tagged(mut out, mut at, "refusal", m),
+            .ReasoningText(m) => put_tagged(mut out, mut at, "reasoning_text", m),
+            .SummaryText(m) => put_tagged(mut out, mut at, "summary_text", m),
+            .InputText(m) => put_tagged(mut out, mut at, "input_text", m),
+            .Text(m) => put_tagged(mut out, mut at, "text", m),
+            .InputImage(m) => put_tagged(mut out, mut at, "input_image", m),
+            .InputFile(m) => put_tagged(mut out, mut at, "input_file", m),
+            .InputVideo(m) => put_tagged(mut out, mut at, "input_video", m),
+            .Other(raw) => std.Json.to_json(raw, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.Part fails { std.json.Bad } {
+        std.Json.from_json_at<openresponses.Part>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.Part fails { std.json.Bad } {
+        match peek_tag(bytes, at, depth)?.kind ?? "" {
+            "output_text" => .OutputText(std.Json.from_json_at<openresponses.OutputText>(bytes, mut at, depth)?),
+            "refusal" => .Refusal(std.Json.from_json_at<openresponses.Refusal>(bytes, mut at, depth)?),
+            "reasoning_text" => .ReasoningText(std.Json.from_json_at<openresponses.TextPart>(bytes, mut at, depth)?),
+            "summary_text" => .SummaryText(std.Json.from_json_at<openresponses.TextPart>(bytes, mut at, depth)?),
+            "input_text" => .InputText(std.Json.from_json_at<openresponses.TextPart>(bytes, mut at, depth)?),
+            "text" => .Text(std.Json.from_json_at<openresponses.TextPart>(bytes, mut at, depth)?),
+            "input_image" => .InputImage(std.Json.from_json_at<openresponses.InputImage>(bytes, mut at, depth)?),
+            "input_file" => .InputFile(std.Json.from_json_at<openresponses.InputFile>(bytes, mut at, depth)?),
+            "input_video" => .InputVideo(std.Json.from_json_at<openresponses.InputVideo>(bytes, mut at, depth)?),
+            _ => .Other(std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?),
+        }
+    }
+    fn absent() -> openresponses.Part fails { std.json.Bad } { fail missing_object() }
+}

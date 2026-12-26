@@ -1,0 +1,8 @@
+/// The server program that the compliance kit can be pointed at by hand. It's a package of its own
+/// because only a project's own root may wire `std.tasks.PoolTasks`, and `openresponses` is fetched
+/// by others.
+Package {
+    name: "conformance"
+    version: "0.1.0"
+    deps: [Dep { name: "openresponses", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+}

@@ -1,0 +1,342 @@
+/// Items: the units a conversation is made of. `InputItem` is what a request may hold, and `Item`
+/// what a response does. `Item.to_input` makes an output item input for the next request.
+namespace openresponses
+
+/// The model's call of a function. `arguments` is JSON text.
+@derive(std.Json, Eq)
+pub struct openresponses.FunctionCall {
+    pub id: str
+    pub call_id: str
+    pub name: str
+    pub arguments: str
+    pub status: openresponses.ItemStatus = .Completed
+}
+
+/// What a function answered.
+@derive(std.Json, Eq)
+pub struct openresponses.FunctionOutput {
+    pub id: str
+    pub call_id: str
+    pub output: openresponses.TextOr<openresponses.InputPart>
+    pub status: openresponses.ItemStatus = .Completed
+}
+
+/// A message in a response.
+@derive(std.Json, Eq)
+pub struct openresponses.Message {
+    pub id: str
+    pub role: openresponses.Role = .Assistant
+    pub content: Vec<openresponses.Part>
+    pub status: openresponses.ItemStatus = .Completed
+    @std.Json(omit_empty) pub phase: Option<openresponses.Phase> = .None
+}
+
+/// The model's reasoning. `encrypted_content` carries it to the next request without the server storing it.
+@derive(std.Json, Eq)
+pub struct openresponses.Reasoning {
+    pub id: str
+    pub summary: Vec<openresponses.Part> = []
+    @std.Json(omit_empty) pub content: Option<Vec<openresponses.Part>> = .None
+    @std.Json(omit_empty) pub encrypted_content: Option<str> = .None
+}
+
+/// Earlier conversation, compacted. Pass it back as it is.
+@derive(std.Json, Eq)
+pub struct openresponses.Compaction {
+    pub id: str
+    pub encrypted_content: str
+}
+
+/// An output item.
+@derive(Eq)
+pub enum openresponses.Item {
+    Message(openresponses.Message)
+    FunctionCall(openresponses.FunctionCall)
+    FunctionOutput(openresponses.FunctionOutput)
+    Reasoning(openresponses.Reasoning)
+    Compaction(openresponses.Compaction)
+    /// A type this library doesn't know, as sent.
+    Other(std.json.Value)
+}
+
+impl std.Json for openresponses.Item {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Message(m) => put_tagged(mut out, mut at, "message", m),
+            .FunctionCall(m) => put_tagged(mut out, mut at, "function_call", m),
+            .FunctionOutput(m) => put_tagged(mut out, mut at, "function_call_output", m),
+            .Reasoning(m) => put_tagged(mut out, mut at, "reasoning", m),
+            .Compaction(m) => put_tagged(mut out, mut at, "compaction", m),
+            .Other(raw) => std.Json.to_json(raw, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.Item fails { std.json.Bad } {
+        std.Json.from_json_at<openresponses.Item>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.Item fails { std.json.Bad } {
+        match peek_tag(bytes, at, depth)?.kind ?? "" {
+            "message" => .Message(std.Json.from_json_at<openresponses.Message>(bytes, mut at, depth)?),
+            "function_call" => .FunctionCall(std.Json.from_json_at<openresponses.FunctionCall>(bytes, mut at, depth)?),
+            "function_call_output" => .FunctionOutput(std.Json.from_json_at<openresponses.FunctionOutput>(bytes, mut at, depth)?),
+            "reasoning" => .Reasoning(std.Json.from_json_at<openresponses.Reasoning>(bytes, mut at, depth)?),
+            "compaction" => .Compaction(std.Json.from_json_at<openresponses.Compaction>(bytes, mut at, depth)?),
+            _ => .Other(std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?),
+        }
+    }
+    fn absent() -> openresponses.Item fails { std.json.Bad } { fail missing_object() }
+}
+
+/// Who a message is from.
+@derive(std.Json, Eq, Show, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum openresponses.Role {
+    User
+    Assistant
+    System
+    Developer
+}
+
+/// An earlier function call, given back to the model.
+@derive(std.Json, Eq)
+pub struct openresponses.CallInput {
+    @std.Json(omit_empty) pub id: Option<str> = .None
+    pub call_id: str
+    pub name: str
+    pub arguments: str
+    @std.Json(omit_empty) pub status: Option<openresponses.ItemStatus> = .None
+}
+
+/// A function's answer to the call `call_id`.
+@derive(std.Json, Eq)
+pub struct openresponses.OutputInput {
+    @std.Json(omit_empty) pub id: Option<str> = .None
+    pub call_id: str
+    pub output: openresponses.TextOr<openresponses.InputPart>
+    @std.Json(omit_empty) pub status: Option<openresponses.ItemStatus> = .None
+}
+
+/// Earlier reasoning, given back to the model.
+@derive(std.Json, Eq)
+pub struct openresponses.ReasoningInput {
+    @std.Json(omit_empty) pub id: Option<str> = .None
+    pub summary: Vec<openresponses.Part> = []
+    @std.Json(omit_empty) pub encrypted_content: Option<str> = .None
+}
+
+/// Compacted conversation, from `/responses/compact`.
+@derive(std.Json, Eq)
+pub struct openresponses.CompactionInput {
+    @std.Json(omit_empty) pub id: Option<str> = .None
+    pub encrypted_content: str
+}
+
+/// An item the server has, by its id.
+@derive(std.Json, Eq)
+pub struct openresponses.Reference {
+    pub id: str
+}
+
+/// A user message.
+@derive(Eq)
+pub struct openresponses.UserMessage {
+    pub id: Option<str> = .None
+    pub content: Vec<openresponses.InputPart>
+}
+
+/// A system or developer message: instructions.
+@derive(Eq)
+pub struct openresponses.InstructionMessage {
+    pub id: Option<str> = .None
+    pub content: Vec<openresponses.InputPart>
+}
+
+/// An earlier assistant message.
+@derive(Eq)
+pub struct openresponses.AssistantMessage {
+    pub id: Option<str> = .None
+    pub content: Vec<openresponses.AssistantPart>
+    pub phase: Option<openresponses.Phase> = .None
+}
+
+/// An input item.
+@derive(Eq)
+pub enum openresponses.InputItem {
+    User(openresponses.UserMessage)
+    System(openresponses.InstructionMessage)
+    Developer(openresponses.InstructionMessage)
+    Assistant(openresponses.AssistantMessage)
+    FunctionCall(openresponses.CallInput)
+    FunctionOutput(openresponses.OutputInput)
+    Reasoning(openresponses.ReasoningInput)
+    Compaction(openresponses.CompactionInput)
+    Reference(openresponses.Reference)
+    /// A type this library doesn't know, as sent.
+    Other(std.json.Value)
+}
+
+/// A user message of `text`.
+pub fn openresponses.InputItem.user(text: str) -> openresponses.InputItem {
+    .User(openresponses.UserMessage { content: [openresponses.InputPart.Text(openresponses.TextPart { text: text.clone() })] })
+}
+
+/// A system message of `text`.
+pub fn openresponses.InputItem.system(text: str) -> openresponses.InputItem {
+    .System(openresponses.InstructionMessage { content: [openresponses.InputPart.Text(openresponses.TextPart { text: text.clone() })] })
+}
+
+/// A developer message of `text`.
+pub fn openresponses.InputItem.developer(text: str) -> openresponses.InputItem {
+    .Developer(openresponses.InstructionMessage { content: [openresponses.InputPart.Text(openresponses.TextPart { text: text.clone() })] })
+}
+
+/// An earlier assistant message of `text`.
+pub fn openresponses.InputItem.assistant(text: str) -> openresponses.InputItem {
+    .Assistant(openresponses.AssistantMessage { content: [openresponses.AssistantPart.Text(openresponses.OutputText { text: text.clone() })] })
+}
+
+/// The answer `text` to the function call `call_id`.
+pub fn openresponses.InputItem.function_output(call_id: str, text: str) -> openresponses.InputItem {
+    .FunctionOutput(openresponses.OutputInput { call_id: call_id.clone(), output: .Text(text.clone()) })
+}
+
+/// The item's id, when it has one.
+pub fn openresponses.InputItem.id(item: openresponses.InputItem) -> Option<str> {
+    match item {
+        .User(m) => m.id.clone(),
+        .System(m) | .Developer(m) => m.id.clone(),
+        .Assistant(m) => m.id.clone(),
+        .FunctionCall(m) => m.id.clone(),
+        .FunctionOutput(m) => m.id.clone(),
+        .Reasoning(m) => m.id.clone(),
+        .Compaction(m) => m.id.clone(),
+        .Reference(m) => .Some(m.id.clone()),
+        .Other(raw) => (raw.get_view("id") ?? std.json.Value.Null).as_str(),
+    }
+}
+
+/// A message on the wire.
+@derive(std.Json)
+priv struct WireMessage<T> {
+    @std.Json(omit_empty) id: Option<str> = .None
+    role: openresponses.Role
+    @std.Json(omit_empty) phase: Option<openresponses.Phase> = .None
+    content: openresponses.TextOr<T>
+}
+
+priv fn put_message<T: std.Json + std.Clone>(mut out: [u8], mut at: u64, role: openresponses.Role, id: Option<str>, phase: Option<openresponses.Phase>, content: Vec<T>) {
+    put_tagged(mut out, mut at, "message", WireMessage<T> { id: id.clone(), role, phase: phase.clone(), content: .Parts(content.clone()) })
+}
+
+priv fn input_parts(content: openresponses.TextOr<openresponses.InputPart>) -> Vec<openresponses.InputPart> {
+    match content {
+        .Text(text) => [openresponses.InputPart.Text(openresponses.TextPart { text: text.clone() })],
+        .Parts(parts) => parts.clone(),
+    }
+}
+
+priv fn read_message(bytes: [u8], mut at: u64, depth: u64, role: str) -> openresponses.InputItem fails { std.json.Bad } {
+    if role == "assistant" {
+        let m = std.Json.from_json_at<WireMessage<openresponses.AssistantPart>>(bytes, mut at, depth)?
+        let content: Vec<openresponses.AssistantPart> = match m.content {
+            .Text(text) => [openresponses.AssistantPart.Text(openresponses.OutputText { text: text.clone() })],
+            .Parts(parts) => parts.clone(),
+        }
+        return .Assistant(openresponses.AssistantMessage { id: m.id.clone(), content, phase: m.phase.clone() })
+    }
+    let m = std.Json.from_json_at<WireMessage<openresponses.InputPart>>(bytes, mut at, depth)?
+    let content = input_parts(m.content)
+    match m.role {
+        .System => .System(openresponses.InstructionMessage { id: m.id.clone(), content }),
+        .Developer => .Developer(openresponses.InstructionMessage { id: m.id.clone(), content }),
+        .User | .Assistant => .User(openresponses.UserMessage { id: m.id.clone(), content }),
+    }
+}
+
+impl std.Json for openresponses.InputItem {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .User(m) => put_message(mut out, mut at, .User, m.id, .None, m.content),
+            .System(m) => put_message(mut out, mut at, .System, m.id, .None, m.content),
+            .Developer(m) => put_message(mut out, mut at, .Developer, m.id, .None, m.content),
+            .Assistant(m) => put_message(mut out, mut at, .Assistant, m.id, m.phase, m.content),
+            .FunctionCall(m) => put_tagged(mut out, mut at, "function_call", m),
+            .FunctionOutput(m) => put_tagged(mut out, mut at, "function_call_output", m),
+            .Reasoning(m) => put_tagged(mut out, mut at, "reasoning", m),
+            .Compaction(m) => put_tagged(mut out, mut at, "compaction", m),
+            .Reference(m) => put_tagged(mut out, mut at, "item_reference", m),
+            .Other(raw) => std.Json.to_json(raw, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.InputItem fails { std.json.Bad } {
+        std.Json.from_json_at<openresponses.InputItem>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.InputItem fails { std.json.Bad } {
+        let tag = peek_tag(bytes, at, depth)?
+        // Without a `type`, an item with a `role` is a message, and any other a reference.
+        let kind = tag.kind.clone() ?? (if tag.role.is_some() { "message" } else { "item_reference" })
+        match kind {
+            "message" => read_message(bytes, mut at, depth, tag.role ?? "")?,
+            "function_call" => .FunctionCall(std.Json.from_json_at<openresponses.CallInput>(bytes, mut at, depth)?),
+            "function_call_output" => .FunctionOutput(std.Json.from_json_at<openresponses.OutputInput>(bytes, mut at, depth)?),
+            "reasoning" => .Reasoning(std.Json.from_json_at<openresponses.ReasoningInput>(bytes, mut at, depth)?),
+            "compaction" => .Compaction(std.Json.from_json_at<openresponses.CompactionInput>(bytes, mut at, depth)?),
+            "item_reference" => .Reference(std.Json.from_json_at<openresponses.Reference>(bytes, mut at, depth)?),
+            _ => .Other(std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?),
+        }
+    }
+    fn absent() -> openresponses.InputItem fails { std.json.Bad } { fail missing_object() }
+}
+
+/// The item's id.
+pub fn openresponses.Item.id(item: openresponses.Item) -> str {
+    match item {
+        .Message(m) => m.id.clone(),
+        .FunctionCall(m) => m.id.clone(),
+        .FunctionOutput(m) => m.id.clone(),
+        .Reasoning(m) => m.id.clone(),
+        .Compaction(m) => m.id.clone(),
+        .Other(raw) => (raw.get_view("id") ?? std.json.Value.Null).as_str() ?? "",
+    }
+}
+
+/// The item as input for the next request.
+pub fn openresponses.Item.to_input(item: openresponses.Item) -> openresponses.InputItem {
+    match item {
+        .Message(m) => match m.role {
+            .Assistant => .Assistant(openresponses.AssistantMessage { id: .Some(m.id.clone()), content: [assistant_part(p) for p in m.content], phase: m.phase.clone() }),
+            .User => .User(openresponses.UserMessage { id: .Some(m.id.clone()), content: [input_part(p) for p in m.content] }),
+            .System => .System(openresponses.InstructionMessage { id: .Some(m.id.clone()), content: [input_part(p) for p in m.content] }),
+            .Developer => .Developer(openresponses.InstructionMessage { id: .Some(m.id.clone()), content: [input_part(p) for p in m.content] }),
+        },
+        .FunctionCall(m) => .FunctionCall(openresponses.CallInput { id: .Some(m.id.clone()), call_id: m.call_id.clone(), name: m.name.clone(), arguments: m.arguments.clone(), status: .Some(m.status.clone()) }),
+        .FunctionOutput(m) => .FunctionOutput(openresponses.OutputInput { id: .Some(m.id.clone()), call_id: m.call_id.clone(), output: m.output.clone(), status: .Some(m.status.clone()) }),
+        .Reasoning(m) => .Reasoning(openresponses.ReasoningInput { id: .Some(m.id.clone()), summary: m.summary.clone(), encrypted_content: m.encrypted_content.clone() }),
+        .Compaction(m) => .Compaction(openresponses.CompactionInput { id: .Some(m.id.clone()), encrypted_content: m.encrypted_content.clone() }),
+        .Other(raw) => .Other(raw.clone()),
+    }
+}
+
+/// `p` as part of an earlier assistant message. One that isn't output is passed as sent.
+priv fn assistant_part(p: openresponses.Part) -> openresponses.AssistantPart {
+    match p {
+        .OutputText(t) => .Text(t.clone()),
+        .Refusal(r) => .Refusal(r.clone()),
+        other => .Other(raw_part(other)),
+    }
+}
+
+/// `p` as part of an input message. One that isn't input is passed as sent.
+priv fn input_part(p: openresponses.Part) -> openresponses.InputPart {
+    match p {
+        .InputText(t) => .Text(t.clone()),
+        .InputImage(i) => .Image(i.clone()),
+        .InputFile(f) => .File(f.clone()),
+        .InputVideo(v) => .Video(v.clone()),
+        other => .Other(raw_part(other)),
+    }
+}
+
+priv fn raw_part(p: openresponses.Part) -> std.json.Value {
+    // What `encode` writes always parses.
+    std.json.Value.parse(std.json.encode(p)) ?? std.json.Value.Null
+}

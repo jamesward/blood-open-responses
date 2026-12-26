@@ -1,0 +1,291 @@
+/// Serving Open Responses over HTTP: `POST /responses` answered with JSON or an event stream,
+/// `GET /responses` upgraded to a WebSocket (`socket.blood`), and `POST /responses/compact`.
+namespace openresponses
+
+/// Settings for `serve`.
+pub struct openresponses.ServeConfig {
+    /// The path the API is under.
+    pub base: str = "/v1"
+    /// How many responses can be written at once, over event streams and WebSockets.
+    pub streams: u64 = 64
+    /// How many requests without streaming can be answered at once.
+    pub workers: u64 = 16
+    /// The origins of web pages that may use the server. A request with any other `Origin` is
+    /// refused, so that a page somebody visits can't use a server on their machine. `"*"` allows
+    /// any.
+    pub allowed_origins: Vec<str> = []
+    /// The most connections open at once. Past it, new ones wait.
+    pub max_connections: u64 = 4_096
+    /// The largest request, or WebSocket message.
+    pub max_body: u64 = 33_554_432
+    /// How long an idle keep-alive connection stays open.
+    pub idle_ms: u64 = 30_000
+    /// How long a WebSocket may stay open.
+    pub socket_ms: u64 = 3_600_000
+}
+
+/// Why serving ended.
+pub enum openresponses.ServeError {
+    Listener(std.sys.IoError)
+    Workers(http.WorkerLimitExceeded)
+    Routes(http.RouteConflict)
+}
+
+impl std.Show for openresponses.ServeError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Listener(e) => s.push("listener: ${std.text.show(e)}"),
+            .Workers(e) => s.push("workers: ${std.text.show(e)}"),
+            .Routes(e) => s.push("routes: ${std.text.show(e)}"),
+        }
+    }
+}
+
+/// What the program provides: its model, where conversations are kept, and who may use it.
+pub bundle openresponses.Serving = { openresponses.Responder, openresponses.Store, openresponses.Access }
+
+/// A listener on `127.0.0.1:port`. Port `0` picks a free one (see `std.sys.Net.local_port`).
+pub fn openresponses.listen_local(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+}
+
+priv const POST_RESPONSES: u32 = 0
+priv const GET_RESPONSES: u32 = 1
+priv const POST_COMPACT: u32 = 2
+
+/// How often streams are looked at for something to send.
+priv const TICK_MS: u64 = 10
+
+/// The most tasks one `std.tasks.run_workers` call runs at once.
+priv const RUN_GROUP: u64 = 64
+
+/// A response to write to a stream.
+priv enum Job {
+    /// A checked request's, as server-sent events.
+    Sse { stream: u64, turn: openresponses.Turn, owner: str, response: openresponses.Response }
+    /// The answer to a WebSocket's message.
+    Socket { stream: u64, message: str, owner: str, last: Option<LastTurn> }
+}
+
+/// Serves on `listener` until the enclosing task scope is cancelled. The listener stays the
+/// caller's.
+pub fn openresponses.serve(config: openresponses.ServeConfig, listener: std.os.Fd) needs { openresponses.Serving, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { openresponses.ServeError } {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    let arrivals: std.sync.Channel<Arrival> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move arrivals)
+    let boxes = std.sync.Shared.new_mutex<Outboxes>(Outboxes {})
+    defer std.sync.Shared.release_mutex(move boxes)
+    // Half of the threads at most, so that streams have some whatever the machine.
+    let workers = std.num.max(1, std.num.min(config.workers, http.WorkerPool.max_workers() / 2))
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: std.num.max(1, config.max_connections) },
+        workers,
+        max_response_bytes: 1_099_511_627_776,
+    }) catch { e => fail openresponses.ServeError.Workers(e) }
+    defer pool.release()
+    let failure: Option<openresponses.ServeError> = .None
+    scope {
+        let runners = fork { run_jobs(jobs, boxes, std.num.max(1, config.streams)) }
+        let sockets = fork { serve_sockets(config, arrivals, jobs, boxes) }
+        let answers = fork { provide { HttpWorker(config, jobs, boxes), http.SseHub.None } { pool.run() } }
+        provide { HttpExchange(config, arrivals, boxes), CancelTicker, http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
+            let raw = std.os.from_raw(listener.borrow().raw_fd())
+            failure = try {
+                http.serve_exchange_on(raw, http.ServeOptions {
+                    addr: 0,
+                    config: http.Config { max_body: config.max_body, idle_ms: config.idle_ms, read_progress_ms: 10_000, queue_at_cap: true },
+                    max_conns: std.num.max(1, config.max_connections),
+                    tick_ms: .Some(TICK_MS),
+                    drain_ms: 1_000,
+                })?
+                Option<openresponses.ServeError>.None
+            } catch {
+                std.sys.IoError { kind, path } => Option<openresponses.ServeError>.Some(.Listener(std.sys.IoError { kind, path })),
+                e => Option<openresponses.ServeError>.Some(.Routes(e)),
+            }
+            let _ = std.os.into_raw(move raw)
+        }
+        // Whoever still writes finds the clients gone.
+        std.sync.Shared.with_mutex(boxes) { mut b => b.boxes = Map.new() }
+        jobs.close()
+        pool.close()
+        std.tasks.Task.join_ok(move answers)
+        std.tasks.Task.join_ok(move sockets)
+        std.tasks.Task.join_ok(move runners)
+    }
+    if move failure is .Some(e) { fail e }
+}
+
+/// Stops the server once the task scope serving it is cancelled.
+priv layer CancelTicker: http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if std.tasks.scope_cancelled() { http.TickAction.Stop } else { http.TickAction.Continue }
+    }
+}
+
+/// `n` tasks that write responses, in groups of at most `RUN_GROUP`.
+priv fn run_jobs(jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, n: u64) needs { openresponses.Serving, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if n <= RUN_GROUP {
+        let _ = std.tasks.run_workers(n) { _ => job_loop(jobs, boxes) }
+        return
+    }
+    scope {
+        let rest = fork { run_more_jobs(jobs, boxes, n - RUN_GROUP) }
+        let _ = std.tasks.run_workers(RUN_GROUP) { _ => job_loop(jobs, boxes) }
+        std.tasks.Task.join_ok(move rest)
+    }
+}
+
+/// `run_jobs`. Blood 0.0.23 can't link a function that calls itself in its own `fork`.
+priv fn run_more_jobs(jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, n: u64) needs { openresponses.Serving, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    run_jobs(jobs, boxes, n)
+}
+
+/// Runs jobs until `jobs` closes or the scope is cancelled.
+priv fn job_loop(jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) needs { openresponses.Serving, std.sys.Clock, std.sys.Random } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let r = jobs.recv_timeout(250_000_000)
+        let .Ok(job) = move r else {
+            if jobs.is_closed() { return }
+            continue
+        }
+        match move job {
+            .Sse { stream, turn, owner, response } => {
+                let output = Output.Stream { stream, format: .Sse, boxes: boxes.share() }
+                if run_turn(turn, owner, move response, move output) is .Response { .. } {
+                    // Older clients wait for it.
+                    let _ = put_box(boxes, stream, "data: [DONE]\n\n")
+                }
+                end_box(boxes, stream, .None)
+            },
+            .Socket { stream, message, owner, last } => {
+                let kept = answer_message(message, owner, last, stream, boxes)
+                end_box(boxes, stream, kept)
+            },
+        }
+    }
+}
+
+/// The reactor's side: WebSocket upgrades, and sending event streams.
+priv layer HttpExchange(config: openresponses.ServeConfig, arrivals: std.sync.Channel<Arrival>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>): http.Exchange needs { openresponses.Access } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "${config.base}/responses", POST_RESPONSES, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Get, "${config.base}/responses", GET_RESPONSES, http.BodyPlan.Buffer {})?
+        b.add_with_plan(.Post, "${config.base}/responses/compact", POST_COMPACT, http.BodyPlan.Worker {})?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id != GET_RESPONSES || !(req.method() is .Get) {
+            if meta.match_status == 405 { return refuse(openresponses.ApiError { status: 405, error: openresponses.ErrorBody { kind: .Some(.InvalidRequest), message: "Method not allowed." } }) }
+            return refuse(openresponses.ApiError.not_found("There's nothing here.", .None))
+        }
+        let owner = admit(config, req) catch { e => return refuse(e) }
+        let head = upgrade_head(req) catch { e => return refuse(e) }
+        std.sync.Shared.with_mutex(boxes) { mut b => b.upgrades.insert(meta.conn_id.raw(), owner) }
+        http.Outcome.Upgrade { head }
+    }
+    fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let owner = std.sync.Shared.with_mutex(boxes) { mut b => b.upgrades.remove(meta.conn_id.raw()) } ?? return .Some(move detached)
+        let (_, fd, buffered) = http.DetachedConn.into_raw(move detached)
+        // The channel lives as long as the reactor, so somebody takes it.
+        let _ = arrivals.send(Arrival { fd, buffered, owner })
+        .None
+    }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let .Some(box) = take_box(boxes, flight.raw()) else { return .Abort }
+        for m in box.messages { out.push_str(m) }
+        if box.ended { .Done } else if box.messages.is_empty() { .Wait } else { .More }
+    }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        std.sync.Shared.with_mutex(boxes) { mut b =>
+            if b.conns.remove(meta.conn_id.raw()) is .Some(stream) { let _ = b.boxes.remove(stream) }
+        }
+    }
+}
+
+/// The worker pool's side: everything about a `POST`, except writing an event stream.
+priv layer HttpWorker(config: openresponses.ServeConfig, jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>): http.WorkerHandler needs { openresponses.Serving, std.sys.Clock, std.sys.Random } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        answer_post(config, meta, req, jobs, boxes) catch { e => refuse(e) }
+    }
+}
+
+priv fn answer_post(config: openresponses.ServeConfig, meta: http.RequestMeta, req: http.Request, jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) -> http.Outcome needs { openresponses.Serving, std.sys.Clock, std.sys.Random } fails { openresponses.ApiError } {
+    let owner = admit(config, req)?
+    let kind = (req.header("content-type") ?? "").lower()
+    // A page can send other types without the browser asking the server first.
+    if !kind.starts_with("application/json") { fail openresponses.ApiError { status: 415, error: openresponses.ErrorBody { kind: .Some(.InvalidRequest), message: "Content-Type must be application/json." } } }
+    let body = std.bytes.to_str(req.body_bytes()) catch { _ => fail openresponses.ApiError.invalid("The body isn't UTF-8.", .None) }
+    if meta.route_id == POST_COMPACT {
+        return json_reply(200, std.json.encode(compact(body, owner)?))
+    }
+    let asked = decode_request<openresponses.Request>(body)?
+    let streaming = decode_request<StreamFlag>(body)?.stream ?? false
+    let turn = prepare(asked, owner, .None)?
+    let response = new_response(turn)?
+    if !streaming {
+        return match run_turn(turn, owner, response, .Discard) {
+            .Response { error: .Some(e), .. } => refuse(e),
+            .Response { response: done, .. } => json_reply(200, std.json.encode(done)),
+            .Gone => http.Outcome.Abort,
+        }
+    }
+    let stream = open_box(boxes)
+    std.sync.Shared.with_mutex(boxes) { mut b => b.conns.insert(meta.conn_id.raw(), stream) }
+    let _ = jobs.send(Job.Sse { stream, turn, owner, response })
+    http.Outcome.Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(stream) }
+}
+
+@derive(std.Json, Copy)
+priv struct StreamFlag { stream: Option<bool> }
+
+priv fn decode_request<T: std.Json>(body: str) -> T fails { openresponses.ApiError } {
+    std.json.decode<T>(body) catch { e => fail openresponses.ApiError.invalid("The request isn't valid: ${e.format()}", .None) }
+}
+
+/// Answers a `/responses/compact` request with `body`.
+priv fn compact(body: str, owner: str) -> openresponses.CompactedResponse needs { openresponses.Serving, std.sys.Clock, std.sys.Random } fails { openresponses.ApiError } {
+    let req = decode_request<openresponses.CompactRequest>(body)?
+    if req.model.is_empty() { fail openresponses.ApiError.invalid("model is required", .Some("model")) }
+    let earlier = match req.previous_response_id {
+        .Some(id) => Option<openresponses.Conversation>.Some(load_conversation(id, owner, .None)?),
+        .None => Option<openresponses.Conversation>.None,
+    }
+    let input = whole_input(earlier, req.input)?
+    if input.is_empty() { fail openresponses.ApiError.invalid("input is required", .Some("input")) }
+    let done = openresponses.Responder.compact(openresponses.CompactTurn { model: req.model.clone(), input, request: req })?
+    let item = openresponses.Item.Compaction(openresponses.Compaction { id: new_id("cmp")?, encrypted_content: done.encrypted_content })
+    openresponses.CompactedResponse { id: new_id("resp")?, created_at: unix_seconds(), output: [item], usage: done.usage }
+}
+
+/// Who sent `req`, if they may use the server.
+priv fn admit(config: openresponses.ServeConfig, req: http.Request) -> str needs { openresponses.Access } fails { openresponses.ApiError } {
+    if req.header("origin") is .Some(origin) && !config.allowed_origins.contains("*") && !config.allowed_origins.contains(origin) {
+        fail openresponses.ApiError { status: 403, error: openresponses.ErrorBody { kind: .Some(.InvalidRequest), message: "This origin isn't allowed." } }
+    }
+    let sent = req.header("authorization") ?? ""
+    let token = if sent.len() > 7 && sent[0..7].lower() == "bearer " { Option<str>.Some(sent[7..sent.len()].trim()) } else { Option<str>.None }
+    openresponses.Access.check(token)?
+}
+
+/// The head that turns `req`'s connection into a WebSocket.
+priv fn upgrade_head(req: http.Request) -> http.ResponseHead fails { openresponses.ApiError } {
+    if (req.header("upgrade") ?? "").lower() != "websocket" {
+        fail openresponses.ApiError { status: 426, error: openresponses.ErrorBody { kind: .Some(.InvalidRequest), message: "GET is for WebSockets. Send a POST for a response over HTTP." } }
+    }
+    let accept = http.websocket_accept_key(req.header("sec-websocket-key") ?? "")
+    if accept.is_empty() || req.header("sec-websocket-version") != .Some("13") { fail openresponses.ApiError.invalid("Not a WebSocket version 13 handshake.", .None) }
+    let head = http.ResponseHead.new(101)
+    try { head.with_header("Upgrade", "websocket")?.with_header("Connection", "Upgrade")?.with_header("Sec-WebSocket-Accept", accept)? } catch {
+        _ => fail openresponses.ApiError.server("bad handshake headers"),
+    }
+}
+
+priv fn json_reply(status: u16, body: str) -> http.Outcome {
+    http.Outcome.Reply(http.Response { status, content_type: "application/json", headers: "", body: http.Body.Text(body.clone()) })
+}
+
+priv fn refuse(e: openresponses.ApiError) -> http.Outcome {
+    json_reply(e.status, std.json.encode(ErrorEnvelope { error: e.error.clone() }))
+}

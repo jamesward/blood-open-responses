@@ -1,0 +1,38 @@
+This is a Blood package (`package.blood` + `.blood` files): a client and a server for
+[Open Responses](https://www.openresponses.org/), with Amazon Bedrock Mantle support.
+
+The repository is a workspace: the `openresponses` package at the root, and `conformance/`, a server program to point the compliance kit at by hand. It's a package of its own because only a project's own root may wire `std.tasks.PoolTasks`, and `openresponses` is fetched by other projects. Grants and the toolchain pin live in `workspace.blood`.
+
+## Skills
+
+Follow the `zen-of-projects` Skill (its "Blood Projects" section); this file records only project facts and exceptions. For the Blood language, follow the `blood` Skill; for design, domain modeling, effects and testing strategy, follow `zen-of-james`. Read the relevant ones before working.
+
+## MCP servers
+
+`.mcp.json` and `.kiro/settings/mcp.json` name two: `skills` (the Skills above) and `blood-skill` (the `blood` Skill at the toolchain's version, so change its URL with the pin). Their tools and resources may be deferred: load them first.
+
+## Commands
+
+- `blood check` and `blood lint`: both must stay clean before a commit.
+- `blood test`: everything. `TESTCONTAINERS_REQUIRED=1 blood test` fails instead of passing when no Docker daemon answers.
+- `blood build conformance.server.main -o /tmp/or-server`: the test model as a server on `$PORT`, or with `UPSTREAM=<base URL>` a proxy for another server.
+
+## Spec compliance
+
+- The specification is the 2026-04-24 revision in github.com/openresponses/openresponses (`src/specifications/`). A MUST is never optional. If the compliance kit disagrees with it, follow the specification and say so where the kit is run.
+- The kit's commit is `KIT_COMMIT` in `compliance_tests.blood`, and its image is built on first use. After raising it, correct the number of tests that `assert_all_pass` expects.
+- What other implementations add (unknown items, events, fields, enumeration values) is passed through, never refused.
+- Every README code example is in `readme_tests.blood`.
+
+## Bedrock
+
+- `bedrock_tests.blood` calls the real Mantle endpoint. It passes without running unless `AWS_BEARER_TOKEN_BEDROCK` and `BEDROCK_MODEL_ID` are set. CI doesn't set them.
+- Which base path serves a model (`MantleApi`) is only in the model's card in the Bedrock user guide, so it is the program's to say.
+
+## Maintenance routine
+
+`.factory/MAINTENANCE.md`, run by a scheduled routine.
+
+## Exceptions
+
+`blood-lint.json` allows `unwired_export` (the conformance program makes lint treat this library as a binary, and its public API is the product) and `sleep_in_test` (the tests that sleep wait for real connections to close, which a test clock would skip).

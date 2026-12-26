@@ -1,0 +1,88 @@
+/// The protocol's JSON: what other implementations send, and what they must be able to read.
+namespace openresponses.protocol_tests
+
+/// Decodes `text` as a `T` and encodes it again.
+priv fn again<T: std.Json>(text: str) -> str fails { std.json.Bad } { std.json.encode(std.json.decode<T>(text)?) }
+
+test "a string input is one user message, and null is none" {
+    let r = std.json.decode<openresponses.Request>(r#"{"model":"m","input":"hi"}"#)?
+    assert r.input == openresponses.Input { items: [openresponses.InputItem.user("hi")] }
+    assert std.json.decode<openresponses.Request>(r#"{"model":"m","input":null}"#)?.input.items.is_empty()
+    assert std.json.decode<openresponses.Request>("{}")?.input.items.is_empty()
+}
+
+test "a request writes only what's set" {
+    assert std.json.encode(openresponses.Request.new("m", "hi")) == r#"{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#
+}
+
+test "input messages take a string or parts, by role" {
+    let text = r#"[{"type":"message","role":"system","content":"a"},{"role":"developer","content":"b"},{"type":"message","role":"assistant","phase":"commentary","content":"c"},{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:,","detail":"low"},{"type":"input_file","file_url":"https://x"}]}]"#
+    let items = std.json.decode<openresponses.Input>(text)?.items
+    assert items.len() == 4
+    assert items[0] == openresponses.InputItem.system("a")
+    assert items[1] == openresponses.InputItem.developer("b")
+    assert items[2] == openresponses.InputItem.Assistant(openresponses.AssistantMessage { content: [openresponses.AssistantPart.Text(openresponses.OutputText { text: "c" })], phase: .Some(.Commentary) })
+    assert items[3] == openresponses.InputItem.User(openresponses.UserMessage { content: [openresponses.InputPart.Image(openresponses.InputImage { image_url: .Some("data:,"), detail: .Low }), openresponses.InputPart.File(openresponses.InputFile { file_url: .Some("https://x") })] })
+}
+
+test "an input item without a type is a message or a reference" {
+    assert std.json.decode<openresponses.InputItem>(r#"{"id":"msg_1"}"#)? == openresponses.InputItem.Reference(openresponses.Reference { id: "msg_1" })
+    assert std.json.decode<openresponses.InputItem>(r#"{"role":"user","content":"x"}"#)? == openresponses.InputItem.user("x")
+}
+
+test "items this library doesn't know pass through unchanged" {
+    let text = r#"{"type":"acme:search","id":"s1","status":"completed","hits":[1,2.50,null]}"#
+    assert again<openresponses.Item>(text)? == text
+    assert again<openresponses.InputItem>(text)? == text
+    let item = std.json.decode<openresponses.Item>(text)?
+    assert item.id() == "s1"
+    assert std.json.encode(item.to_input()) == text
+}
+
+test "an unknown enumeration value survives" {
+    assert std.json.decode<openresponses.ReasoningConfig>(r#"{"effort":"max"}"#)?.effort == .Some(openresponses.ReasoningEffort.Other("max"))
+    assert again<openresponses.ReasoningEffort>(r#""max""#)? == r#""max""#
+}
+
+test "output items become input for the next request" {
+    let call = openresponses.Item.FunctionCall(openresponses.FunctionCall { id: "fc_1", call_id: "call_1", name: "f", arguments: "{}" })
+    assert std.json.encode(call.to_input()) == r#"{"type":"function_call","id":"fc_1","call_id":"call_1","name":"f","arguments":"{}","status":"completed"}"#
+    let reasoning = std.json.decode<openresponses.Item>(r#"{"type":"reasoning","id":"rs_1","summary":[],"content":null,"encrypted_content":"x"}"#)?
+    assert std.json.encode(reasoning.to_input()) == r#"{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"x"}"#
+}
+
+test "tool choices" {
+    assert again<openresponses.ToolChoice>(r#""required""#)? == r#""required""#
+    assert again<openresponses.ToolChoice>(r#"{"type":"function","name":"f"}"#)? == r#"{"type":"function","name":"f"}"#
+    let allowed = r#"{"type":"allowed_tools","tools":[{"type":"function","name":"f"}],"mode":"auto"}"#
+    assert again<openresponses.ToolChoice>(allowed)? == allowed
+}
+
+test "a response with fields missing or null still decodes" {
+    let r = std.json.decode<openresponses.Response>(r#"{"id":"resp_1","object":"response","status":"completed","model":"m","temperature":null,"output":[{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"a"},{"type":"output_text","text":"b","annotations":[{"type":"url_citation","url":"u","start_index":0,"end_index":1,"title":"t"}]}]}]}"#)?
+    assert r.text_output() == "ab"
+    assert r.temperature is .None
+    assert r.usage is .None
+}
+
+test "a response writes every field, null when it has no value" {
+    let v = std.json.Value.parse(std.json.encode(openresponses.Response { id: "r", status: .Completed, model: "m", output: [] }))?
+    for name in ["incomplete_details", "error", "usage", "instructions", "max_tool_calls", "prompt_cache_key"] {
+        assert v.get_view(name).is_some()
+    }
+}
+
+test "OpenAI's reasoning events and flat errors are read as the specification's" {
+    let e = std.json.decode<openresponses.Event>(r#"{"type":"response.reasoning_text.delta","sequence_number":3,"item_id":"rs","output_index":0,"content_index":0,"delta":"x"}"#)?
+    assert e == openresponses.Event.ReasoningDelta(openresponses.TextDelta { sequence_number: 3, item_id: "rs", delta: "x" })
+    let flat = std.json.decode<openresponses.Event>(r#"{"type":"error","sequence_number":1,"code":"rate_limit","message":"slow down","param":null}"#)?
+    let nested = std.json.decode<openresponses.Event>(r#"{"type":"error","sequence_number":1,"error":{"code":"rate_limit","message":"slow down","param":null}}"#)?
+    assert flat == nested
+}
+
+test "events this library doesn't know pass through unchanged" {
+    let text = r#"{"type":"acme:trace","sequence_number":9}"#
+    let e = std.json.decode<openresponses.Event>(text)?
+    assert e.name() == "acme:trace"
+    assert std.json.encode(e) == text
+}
