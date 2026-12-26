@@ -138,6 +138,18 @@ test "Mantle's settings from the environment" {
     }
 }
 
+test "OpenAI's settings from the environment" {
+    provide { std.sys.Env.Test } {
+        assert (try openresponses.OpenAiConfig.from_env()) is .Err(.MissingApiKey)
+        std.sys.Env.TestControl.set("OPENAI_API_KEY", "sk-123")
+        let config = openresponses.OpenAiConfig.from_env()?
+        assert config.client().base_url == "https://api.openai.com/v1"
+        assert !"${config}${config.client()}".contains("sk-123")
+        std.sys.Env.TestControl.set("OPENAI_BASE_URL", "http://127.0.0.1:8080/v1/")
+        assert openresponses.OpenAiConfig.from_env()?.client().base_url == "http://127.0.0.1:8080/v1"
+    }
+}
+
 /// A model that asks for the weather until it has been told twice, or for ever.
 priv layer Curious(ever: bool): openresponses.Api {
     fn create(req: openresponses.Request) -> openresponses.Response fails { openresponses.ClientError } {

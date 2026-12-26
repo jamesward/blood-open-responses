@@ -5,7 +5,9 @@ namespace openresponses.bedrock_tests
 
 /// Where the environment says to go, if it does.
 priv fn configured() -> Option<(openresponses.Client, str)> needs { std.sys.Env } fails { openresponses.MantleConfigError } {
-    if (std.sys.Env.var("AWS_BEARER_TOKEN_BEDROCK") ?? "").is_empty() { return .None }
+    for name in ["AWS_BEARER_TOKEN_BEDROCK", "BEDROCK_MODEL_ID"] {
+        if (std.sys.Env.var(name) ?? "").is_empty() { return .None }
+    }
     let config = openresponses.MantleConfig.from_env()?
     if std.sys.Env.var("BEDROCK_MANTLE_API") == .Some("openai") { config.api = .OpenAi }
     .Some((config.client(), openresponses.mantle_model_from_env()?))
@@ -39,5 +41,16 @@ test "bedrock: a function call and its answer" {
             assert run.turns >= 2
             assert run.response.text_output().lower().contains("sunny")
         }
+    }
+}
+
+@timeout(ms: 120000)
+test "bedrock: going on from a stored response" {
+    provide { std.sys.Host, http.tls.Live, http.DnsLookup } {
+        let .Some((client, model)) = configured()? else { return }
+        let first = client.create(openresponses.Request.new(model, "Remember the word marmalade. Reply with OK."))?
+        assert client.retrieve(first.id)?.id == first.id
+        let next = openresponses.Request { previous_response_id: .Some(first.id.clone()), ..openresponses.Request.new(model, "Which word did I ask you to remember? Reply with it alone.") }
+        assert client.create(next)?.text_output().lower().contains("marmalade")
     }
 }

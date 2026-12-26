@@ -1,0 +1,44 @@
+/// OpenAI's API, which speaks Open Responses at `https://api.openai.com/v1` and takes an API key as
+/// a bearer token.
+namespace openresponses
+
+/// How to reach OpenAI.
+@derive(Show)
+pub struct openresponses.OpenAiConfig {
+    pub api_key: openresponses.Secret
+    /// The API's base, without a last slash: a proxy, or a test's server, in place of OpenAI's.
+    pub base_url: str = "https://api.openai.com/v1"
+}
+
+/// A client of the API `c` describes.
+pub fn openresponses.OpenAiConfig.client(c: openresponses.OpenAiConfig) -> openresponses.Client {
+    openresponses.Client { base_url: c.base_url.clone(), api_key: .Some(c.api_key.clone()) }
+}
+
+/// Why the environment doesn't describe OpenAI's API.
+@derive(Eq, Copy)
+pub enum openresponses.OpenAiConfigError {
+    MissingApiKey
+}
+
+impl std.Show for openresponses.OpenAiConfigError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .MissingApiKey => s.push("missing API key (set OPENAI_API_KEY)"),
+        }
+    }
+}
+
+/// The key in `OPENAI_API_KEY`, and the base in `OPENAI_BASE_URL` (OpenAI's without), as OpenAI's
+/// own libraries read them.
+pub fn openresponses.OpenAiConfig.from_env() -> openresponses.OpenAiConfig needs { std.sys.Env } fails { openresponses.OpenAiConfigError } {
+    let key = env_value("OPENAI_API_KEY") ?? fail openresponses.OpenAiConfigError.MissingApiKey
+    let config = openresponses.OpenAiConfig { api_key: openresponses.Secret.new(key) }
+    if env_value("OPENAI_BASE_URL") is .Some(base) { config.base_url = trim_slash(base) }
+    config
+}
+
+/// `url` without a last slash.
+priv fn trim_slash(url: str) -> str {
+    if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
+}

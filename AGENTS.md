@@ -24,9 +24,11 @@ Follow the `zen-of-projects` Skill (its "Blood Projects" section); this file rec
 - What other implementations add (unknown items, events, fields, enumeration values) is passed through, never refused.
 - Every README code example is in `readme_tests.blood`.
 
-## Bedrock
+## OpenAI and Bedrock
 
-- `bedrock_tests.blood` calls the real Mantle endpoint. It passes without running unless `AWS_BEARER_TOKEN_BEDROCK` and `BEDROCK_MODEL_ID` are set. CI doesn't set them.
+- `openai_tests.blood` calls OpenAI's API. It passes without running unless `OPENAI_API_KEY` is set; `OPENAI_MODEL` overrides its model, `gpt-5.4-nano`. CI doesn't set it.
+- `bedrock_tests.blood` calls the real Mantle endpoint. It passes without running unless `AWS_BEARER_TOKEN_BEDROCK` and `BEDROCK_MODEL_ID` are set (`openai.gpt-oss-120b` works under `/v1`). CI doesn't set them.
+- Mantle writes `created_at` as a float (`1798302892.0`) and a function call's `id` as `item_id`. `Timestamp` and an alias on `FunctionCall.id` read them.
 - Which base path serves a model (`MantleApi`) is only in the model's card in the Bedrock user guide, so it is the program's to say.
 
 ## Maintenance routine

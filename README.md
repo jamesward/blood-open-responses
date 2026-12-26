@@ -5,7 +5,7 @@ server that speaks it, [Amazon Bedrock's Mantle endpoint](https://docs.aws.amazo
 included, and a server for your own model or agent, over HTTP, event streams and WebSockets.
 
 The server passes all 17 tests of the official compliance kit. So does a proxy made of the server and the client, which
-puts the client through them too. Bedrock support is tested against stand-ins for Mantle, not yet with a real API key.
+puts the client through them too. The client is also tested against OpenAI's API and Bedrock's Mantle endpoint.
 
 ## Install
 
@@ -51,6 +51,17 @@ A request has every field of the specification. To go on from a response, set `p
 `ClientError` says whether the server `Refused` (and which `kind` of refusal), the connection failed (`Transport`) or
 the answer made no sense (`Protocol`). `e.transient()` says whether trying again may help. The client itself never
 tries again.
+
+### OpenAI
+
+```blood
+fn from_openai() -> str needs { std.sys.Env, openresponses.ClientIo } fails { openresponses.OpenAiConfigError, openresponses.ClientError } {
+    haiku(openresponses.OpenAiConfig.from_env()?.client(), "gpt-5.4-nano")?
+}
+```
+
+`from_env` reads the key in `OPENAI_API_KEY`, and `OPENAI_BASE_URL` in place of `https://api.openai.com/v1` if it's
+set. Or fill in an `OpenAiConfig` yourself.
 
 ### Amazon Bedrock
 
@@ -172,4 +183,5 @@ conversation, so `previous_response_id` works here whatever happens there. For a
 ## Develop
 
 `blood check`, `blood lint` and `blood test`. The compliance kit runs in Docker; without a daemon its tests are skipped.
-To test against Bedrock, set the variables above, and `BEDROCK_MANTLE_API=openai` for a model under `/openai/v1`.
+To test against OpenAI, set `OPENAI_API_KEY`, and `OPENAI_MODEL` for another model than `gpt-5.4-nano`. To test against
+Bedrock, set the variables above, and `BEDROCK_MANTLE_API=openai` for a model under `/openai/v1`.

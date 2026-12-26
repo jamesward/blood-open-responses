@@ -5,7 +5,8 @@ namespace openresponses
 /// The model's call of a function. `arguments` is JSON text.
 @derive(std.Json, Eq)
 pub struct openresponses.FunctionCall {
-    pub id: str
+    /// Amazon Bedrock's Mantle sends it as `item_id`.
+    @std.Json(alias: "item_id") pub id: str
     pub call_id: str
     pub name: str
     pub arguments: str

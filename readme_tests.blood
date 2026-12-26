@@ -7,6 +7,11 @@ priv fn haiku(client: openresponses.Client, model: str) -> str needs { openrespo
     response.text_output()
 }
 
+// README: OpenAI
+priv fn from_openai() -> str needs { std.sys.Env, openresponses.ClientIo } fails { openresponses.OpenAiConfigError, openresponses.ClientError } {
+    haiku(openresponses.OpenAiConfig.from_env()?.client(), "gpt-5.4-nano")?
+}
+
 // README: Amazon Bedrock
 priv fn from_bedrock() -> str needs { std.sys.Env, openresponses.ClientIo } fails { openresponses.MantleConfigError, openresponses.ClientError } {
     let config = openresponses.MantleConfig.from_env()?

@@ -86,3 +86,18 @@ test "events this library doesn't know pass through unchanged" {
     assert e.name() == "acme:trace"
     assert std.json.encode(e) == text
 }
+
+test "Mantle's whole-number timestamps and function calls' item_id are read" {
+    let r = std.json.decode<openresponses.Response>(r#"{"id":"r","object":"response","created_at":1798302892.0,"status":"completed","model":"m","output":[{"type":"function_call","item_id":"fc_1","call_id":"c","name":"f","arguments":"{}","output_index":0,"status":"completed"}]}"#)?
+    assert r.created_at.seconds == 1798302892
+    assert r.function_calls()[0].id == "fc_1"
+    // Written as the specification has them.
+    let text = std.json.encode(r)
+    assert text.contains("\"created_at\":1798302892,") && text.contains("\"id\":\"fc_1\"")
+    for bad in ["1.5", "-1.0", "1e300"] {
+        let t = r#"{"id":"r","created_at":"#
+        t.push(bad)
+        t.push(r#","status":"completed","model":"m","output":[]}"#)
+        assert (try std.json.decode<openresponses.Response>(t)).is_err()
+    }
+}
