@@ -20,3 +20,6 @@ flake.lock
 
 # Third-party content checked locally, not redistributed
 fixtures/local/
+
+# `blood build conformance.server.main` without `-o`
+/server
