@@ -283,3 +283,59 @@ test "a WebSocket needs a key too" {
         }
     }
 }
+
+/// Answers nobody until `n` requests are being answered at once, for 10 seconds at most.
+priv layer Gathering(n: u64): openresponses.Responder needs { std.sys.Clock } {
+    let arrived: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn respond(_turn: openresponses.Turn, mut w: openresponses.ResponseWriter) -> openresponses.Finish fails { openresponses.ApiError, openresponses.Disconnected } {
+        std.sync.Shared.with_mutex(arrived) { mut a => a += 1 }
+        for _ in 0..2_000 {
+            let here = std.sync.Shared.with_mutex(arrived) { mut a => a }
+            if here == n {
+                w.text("all here")?
+                return .Completed { usage: .None }
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        w.text("alone")?
+        .Completed { usage: .None }
+    }
+}
+
+/// Whether the response streamed from `port` says that everybody was there.
+priv fn streamed_together(port: u16) -> bool needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    let s = openresponses.Client { base_url: "http://127.0.0.1:${port}/v1" }.stream(ask("hi"))?
+    defer openresponses.ResponseStream.close(move s)
+    let together = false
+    while s.next()? is .Some(e) {
+        if std.json.encode(e).contains("all here") { together = true }
+    }
+    together
+}
+
+/// `streamed_together` on a task of its own, which `http.Tls` can't be passed to.
+priv fn visitor(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    provide { http.TlsNone, http.DnsLookup } { (try streamed_together(port)).ok() ?? false }
+}
+
+test "more streams than one group of workers are written at once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork {
+                provide { Gathering(70), openresponses.Store.Memory(100), openresponses.Access.Open } {
+                    let _ = (try openresponses.serve(openresponses.ServeConfig { streams: 70 }, listener)).ok()
+                }
+            }
+            defer std.tasks.Task.cancel(move server)
+            let answers = std.tasks.run_workers(2) { _ =>
+                std.tasks.run_workers(35) { _ => visitor(port) }
+            }
+            for group in answers {
+                for together in group { assert together }
+            }
+        }
+    }
+}

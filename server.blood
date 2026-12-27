@@ -6,7 +6,7 @@ namespace openresponses
 pub struct openresponses.ServeConfig {
     /// The path the API is under.
     pub base: str = "/v1"
-    /// How many responses can be written at once, over event streams and WebSockets.
+    /// How many responses can be written at once, over event streams and WebSockets: at most 4,096.
     pub streams: u64 = 64
     /// How many requests without streaming can be answered at once.
     pub workers: u64 = 16
@@ -124,22 +124,13 @@ priv layer CancelTicker: http.Ticker {
     }
 }
 
-/// `n` tasks that write responses, in groups of at most `RUN_GROUP`.
+/// `n` tasks that write responses. `std.tasks.run_workers` runs `RUN_GROUP` at once, so it is
+/// nested, which gives up to `RUN_GROUP * RUN_GROUP`.
 priv fn run_jobs(jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, n: u64) needs { openresponses.Serving, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    if n <= RUN_GROUP {
-        let _ = std.tasks.run_workers(n) { _ => job_loop(jobs, boxes) }
-        return
+    let total = std.num.min(n, RUN_GROUP * RUN_GROUP)
+    let _ = std.tasks.run_workers((total + RUN_GROUP - 1) / RUN_GROUP) { group =>
+        let _ = std.tasks.run_workers(std.num.min(RUN_GROUP, total - group * RUN_GROUP)) { _ => job_loop(jobs, boxes) }
     }
-    scope {
-        let rest = fork { run_more_jobs(jobs, boxes, n - RUN_GROUP) }
-        let _ = std.tasks.run_workers(RUN_GROUP) { _ => job_loop(jobs, boxes) }
-        std.tasks.Task.join_ok(move rest)
-    }
-}
-
-/// `run_jobs`. Blood 0.0.25 can't link a function that calls itself in its own `fork`.
-priv fn run_more_jobs(jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, n: u64) needs { openresponses.Serving, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    run_jobs(jobs, boxes, n)
 }
 
 /// Runs jobs until `jobs` closes or the scope is cancelled.
