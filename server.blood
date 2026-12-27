@@ -137,7 +137,7 @@ priv fn run_jobs(jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mu
     }
 }
 
-/// `run_jobs`. Blood 0.0.24 can't link a function that calls itself in its own `fork`.
+/// `run_jobs`. Blood 0.0.25 can't link a function that calls itself in its own `fork`.
 priv fn run_more_jobs(jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, n: u64) needs { openresponses.Serving, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     run_jobs(jobs, boxes, n)
 }
