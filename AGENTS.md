@@ -54,5 +54,5 @@ The server takes requests from anyone, and the client and `relay` take whatever 
 - Every wait has an end: a WebSocket closes after `socket_idle_ms` without a message, and a `Client` gives up on a response after `total_ms`.
 - Everything a client can make the server hold counts towards `max_memory`: `Outboxes.held` (bodies set aside by `open_conn`, and the boxes) and `socket_held` (`socket_size`). A new buffer that a client fills is added there.
 - Streams and WebSockets wait in `Outboxes.queue`, and `next_job` takes turns among owners. Requests without streaming go to `http`'s workers in arrival order.
-- `Store` keys are only this server's own ids (`new_id`), so `Store.Memory` may use a `Map`.
+- `Store` keys are only this server's own ids (`new_id`), and owners are `Access`'s names, so `Store.Memory` may use a `Map`. It counts conversations as JSON, which is how it keeps them, and one owner's can't push out another's.
 - Already safe: JSON nesting stops at 128 levels, `HttpStream` follows no redirects, `retrieve` ids and Mantle regions are allow-listed, `Secret` shows as `<redacted>`.

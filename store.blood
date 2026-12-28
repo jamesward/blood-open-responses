@@ -3,6 +3,7 @@
 namespace openresponses
 
 /// A conversation up to and including one response.
+@derive(std.Json)
 pub struct openresponses.Conversation {
     /// Who it belongs to, as `Access` named them. Nobody else finds it.
     pub owner: str
@@ -17,35 +18,131 @@ pub shareable service openresponses.Store {
     fn load(id: str) -> Option<openresponses.Conversation> from {} fails { openresponses.ApiError };
 }
 
-priv struct Kept {
-    conversations: Map<str, openresponses.Conversation> = Map.new()
-    /// The ids in the order they came, from `first` on.
-    order: Vec<str> = []
-    first: u64 = 0
+/// How much `Store.MemoryLimited` keeps.
+@derive(Copy)
+pub struct openresponses.StoreLimits {
+    /// The most conversations.
+    pub conversations: u64 = 10_000
+    /// The most bytes of them, as JSON.
+    pub bytes: u64 = 536_870_912
+    /// The most bytes of one owner's, as `Access` names them.
+    pub owner_bytes: u64 = 134_217_728
 }
 
-/// Keeps the last `limit` conversations in memory.
+/// What one owner has kept: the ids in the order they came, from `first` on, and their size.
+priv struct Owned {
+    order: Vec<str> = []
+    first: u64 = 0
+    bytes: u64 = 0
+}
+
+priv struct Kept {
+    /// As JSON, which is what they are counted as, and which is copied quickly under the lock.
+    conversations: Map<str, str> = Map.new()
+    /// By owner.
+    owners: Map<str, Owned> = Map.new()
+    bytes: u64 = 0
+}
+
+/// Keeps the last `limit` conversations in memory, within `StoreLimits`' other defaults.
 pub layer openresponses.Store.Memory(limit: u64): openresponses.Store {
     let kept: std.sync.Shared<std.sync.Mutex<Kept>> = std.sync.Shared.new_mutex<Kept>(Kept {})
-    fn save(id: str, c: openresponses.Conversation) {
-        std.sync.Shared.with_mutex(kept) { mut k =>
-            k.conversations.insert(id.clone(), c.clone())
-            k.order.push(id.clone())
-            while k.order.len() - k.first > limit {
-                let _ = k.conversations.remove(k.order[k.first])
-                k.first += 1
-            }
-            // Let go of the forgotten ids now and then.
-            if k.first > limit {
-                let live = k.order.slice(k.first, k.order.len())
-                k.order = live
-                k.first = 0
-            }
+    fn save(id: str, c: openresponses.Conversation) { keep(kept, openresponses.StoreLimits { conversations: limit }, id, c) }
+    fn load(id: str) -> Option<openresponses.Conversation> fails { openresponses.ApiError } { find(kept, id)? }
+}
+
+/// Keeps conversations in memory, within `limits`. When there are too many, the oldest of whoever
+/// keeps the most is forgotten, so that one client's conversations don't push out everybody else's.
+/// A conversation larger than `owner_bytes` isn't kept.
+pub layer openresponses.Store.MemoryLimited(limits: openresponses.StoreLimits): openresponses.Store {
+    let kept: std.sync.Shared<std.sync.Mutex<Kept>> = std.sync.Shared.new_mutex<Kept>(Kept {})
+    fn save(id: str, c: openresponses.Conversation) { keep(kept, limits, id, c) }
+    fn load(id: str) -> Option<openresponses.Conversation> fails { openresponses.ApiError } { find(kept, id)? }
+}
+
+priv fn keep(kept: std.sync.Shared<std.sync.Mutex<Kept>>, limits: openresponses.StoreLimits, id: str, c: openresponses.Conversation) {
+    // Encoded before the lock is taken: a conversation can be large.
+    let text = std.json.encode(c)
+    let size = text.len()
+    if size > limits.owner_bytes || size > limits.bytes { return }
+    std.sync.Shared.with_mutex(kept) { mut k =>
+        if k.conversations.contains(id) { forget(mut k, id, c.owner) }
+        k.conversations.insert(id.clone(), move text)
+        let mine = k.owners.remove(c.owner) ?? Owned {}
+        mine.order.push(id.clone())
+        mine.bytes += size
+        k.owners.insert(c.owner.clone(), mine)
+        k.bytes += size
+        while owner_bytes(k, c.owner) > limits.owner_bytes {
+            if !forget_oldest(mut k, c.owner) { break }
+        }
+        while k.bytes > limits.bytes || k.conversations.len() > limits.conversations {
+            let .Some(owner) = largest(k) else { break }
+            if !forget_oldest(mut k, owner) { break }
         }
     }
-    fn load(id: str) -> Option<openresponses.Conversation> {
-        std.sync.Shared.with_mutex(kept) { mut k => k.conversations.get_cloned(id) }
+}
+
+priv fn find(kept: std.sync.Shared<std.sync.Mutex<Kept>>, id: str) -> Option<openresponses.Conversation> fails { openresponses.ApiError } {
+    let .Some(text) = std.sync.Shared.with_mutex(kept) { mut k => k.conversations.get_cloned(id) } else { return .None }
+    // Decoded after the lock.
+    .Some(std.json.decode<openresponses.Conversation>(text) catch { _ => fail openresponses.ApiError.server("a kept conversation can't be read") })
+}
+
+priv fn owner_bytes(k: Kept, owner: str) -> u64 {
+    match k.owners.get_view(owner) {
+        .Some(o) => o.bytes,
+        .None => 0,
     }
+}
+
+/// Forgets the conversation of `owner` kept as `id`.
+priv fn forget(mut k: Kept, id: str, owner: str) {
+    let size = match k.conversations.remove(id) {
+        .Some(text) => text.len(),
+        .None => 0,
+    }
+    k.bytes = std.u64.saturating_sub(k.bytes, size)
+    if k.owners.remove(owner) is .Some(o) {
+        let live = [i.clone() for i in o.order.slice(o.first, o.order.len()) if i != id]
+        if !live.is_empty() { k.owners.insert(owner.clone(), Owned { order: live, first: 0, bytes: std.u64.saturating_sub(o.bytes, size) }) }
+    }
+}
+
+/// Forgets the oldest conversation of `owner`. Answers whether there was one.
+priv fn forget_oldest(mut k: Kept, owner: str) -> bool {
+    let o = k.owners.remove(owner) ?? return false
+    if o.first >= o.order.len() { return false }
+    let size = match k.conversations.remove(o.order[o.first]) {
+        .Some(text) => text.len(),
+        .None => 0,
+    }
+    o.first += 1
+    o.bytes = std.u64.saturating_sub(o.bytes, size)
+    k.bytes = std.u64.saturating_sub(k.bytes, size)
+    if o.first < o.order.len() {
+        // Let go of the forgotten ids now and then.
+        if o.first > o.order.len() / 2 {
+            let live = o.order.slice(o.first, o.order.len())
+            o.order = live
+            o.first = 0
+        }
+        k.owners.insert(owner.clone(), o)
+    }
+    true
+}
+
+/// Who keeps the most bytes.
+priv fn largest(k: Kept) -> Option<str> {
+    let best: Option<str> = .None
+    let most: u64 = 0
+    k.owners.for_each { owner, o =>
+        if best.is_none() || o.bytes > most {
+            best = .Some(owner.clone())
+            most = o.bytes
+        }
+    }
+    best
 }
 
 /// Decides who may use a server.

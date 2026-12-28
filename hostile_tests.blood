@@ -389,3 +389,33 @@ test "those who ask take turns for the streams" {
         }
     }
 }
+
+/// A conversation of `owner` with one message of `n` bytes.
+priv fn sized(owner: str, n: u64) -> openresponses.Conversation {
+    openresponses.Conversation { owner: owner.clone(), model: "m", items: [openresponses.InputItem.user("x".repeat(n))] }
+}
+
+test "one owner's conversations don't push out another's, and kept bytes are bounded" {
+    let limits = openresponses.StoreLimits { conversations: 100, bytes: 50_000, owner_bytes: 30_000 }
+    provide { openresponses.Store.MemoryLimited(limits) } {
+        openresponses.Store.save("resp_ann", sized("ann", 10_000))?
+        for i in 0..20 { openresponses.Store.save("resp_bob_${i}", sized("bob", 10_000))? }
+        let ann = openresponses.Store.load("resp_ann")? ?? return assert false
+        assert std.json.encode(ann) == std.json.encode(sized("ann", 10_000))
+        // Bob keeps his last two: a third would be over his share.
+        assert openresponses.Store.load("resp_bob_19")?.is_some()
+        assert openresponses.Store.load("resp_bob_18")?.is_some()
+        assert openresponses.Store.load("resp_bob_17")?.is_none()
+        // Larger than a share isn't kept at all.
+        openresponses.Store.save("resp_big", sized("cat", 40_000))?
+        assert openresponses.Store.load("resp_big")?.is_none()
+        // Past the whole budget, whoever keeps the most gives way first.
+        openresponses.Store.save("resp_cat", sized("cat", 18_000))?
+        openresponses.Store.save("resp_dan", sized("dan", 5_000))?
+        assert openresponses.Store.load("resp_ann")?.is_some()
+        assert openresponses.Store.load("resp_cat")?.is_some()
+        assert openresponses.Store.load("resp_dan")?.is_some()
+        assert openresponses.Store.load("resp_bob_19")?.is_some()
+        assert openresponses.Store.load("resp_bob_18")?.is_none()
+    }
+}

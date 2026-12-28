@@ -186,7 +186,8 @@ A `Responder` writes its answer once, and the client gets it as JSON, as an even
 `ResponseWriter` has `text`, `message`, `reasoning`, `function_call`, `item` and `event`. The server does the rest:
 
 - `turn.input` is the whole conversation, with `previous_response_id` and item references looked up. `Store.Memory` keeps
-  the last so many conversations; write a `Store` layer to keep them elsewhere.
+  the last so many conversations, up to 512 MiB of them and 128 MiB of one owner's (`Store.MemoryLimited` takes other
+  `StoreLimits`); write a `Store` layer to keep them elsewhere.
 - A call that `tool_choice` or `allowed_tools` rules out fails the response.
 - When the client goes away, the next write fails with `Disconnected`.
 - `Access` names who sent a request, and nobody can go on from somebody else's response. `Access.Open` lets anyone in.
