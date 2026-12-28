@@ -32,6 +32,9 @@ pub struct openresponses.Client {
     pub response_ms: u64 = 600_000
     /// The longest silence in the middle of a response.
     pub idle_ms: u64 = 120_000
+    /// The longest a whole response may take, streamed or not: a server that keeps sending a little
+    /// is cut off here. The specification's WebSockets last as long. `0` is no limit.
+    pub total_ms: u64 = 3_600_000
     /// The largest response read.
     pub max_body: u64 = 67_108_864
 }
@@ -222,7 +225,7 @@ priv fn with_headers(c: openresponses.Client, move req: http.ClientRequest, acce
         r = r.with_header("Connection", "close")?
         if c.api_key is .Some(key) { r = r.with_bearer(key.text)? }
         for (name, value) in c.headers { r = r.with_header(name, value)? }
-        r.with_timeout(http.ClientTimeout { connect_ms: c.connect_ms, headers_ms: c.response_ms, total_ms: 0, idle_ms: c.idle_ms })
+        r.with_timeout(http.ClientTimeout { connect_ms: c.connect_ms, headers_ms: c.response_ms, total_ms: c.total_ms, idle_ms: c.idle_ms })
     } catch {
         // The error names the header, not its value.
         e => fail openresponses.ClientError.Protocol { detail: "invalid header: ${std.text.show(e)}" },
