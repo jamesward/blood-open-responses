@@ -25,6 +25,8 @@ priv struct SocketState {
     stream: u64 = 0
     last: Option<LastTurn> = .None
     opened: u64
+    /// When it opened, or the last response written for it ended.
+    active: u64
     /// Close once `tx` is sent.
     closing: bool = false
     /// When to close even if `tx` isn't, once `closing`.
@@ -50,7 +52,7 @@ priv fn serve_sockets(config: openresponses.ServeConfig, arrivals: std.sync.Chan
         let arrived: Vec<Arrival> = []
         let _ = arrivals.drain(mut arrived)
         for a in arrived {
-            let state = SocketState { fd: a.fd, owner: a.owner.clone(), rx: a.buffered.clone(), opened: std.sys.Clock.now() }
+            let state = SocketState { fd: a.fd, owner: a.owner.clone(), rx: a.buffered.clone(), opened: std.sys.Clock.now(), active: std.sys.Clock.now() }
             if sockets.len() < config.max_sockets && watch_socket(mut poll, a.fd) { read_messages(mut state, config) } else { state.dead = true }
             sockets.push(state)
         }
@@ -198,6 +200,7 @@ priv fn step_socket(mut s: SocketState, config: openresponses.ServeConfig, jobs:
                 if box.ended {
                     s.last = box.last.clone()
                     s.stream = 0
+                    s.active = std.sys.Clock.now()
                 }
             },
             // It fell too far behind.
@@ -213,6 +216,8 @@ priv fn step_socket(mut s: SocketState, config: openresponses.ServeConfig, jobs:
             e.error.code = .Some("websocket_connection_limit_reached")
             queue_text(mut s, error_message(e))
             close_socket(mut s, http.WS_CLOSE_NORMAL)
+        } else if s.waiting.is_empty() && (std.sys.Clock.now() - s.active) / 1_000_000 >= config.socket_idle_ms {
+            close_socket(mut s, http.WS_CLOSE_GOING_AWAY)
         } else if !s.waiting.is_empty() {
             let message = s.waiting.remove(0) ?? ""
             s.stream = open_box(boxes)

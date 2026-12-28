@@ -25,6 +25,9 @@ pub struct openresponses.ServeConfig {
     pub idle_ms: u64 = 30_000
     /// How long a WebSocket may stay open.
     pub socket_ms: u64 = 3_600_000
+    /// How long a WebSocket may go without a message while no response is being written for it.
+    /// Pings don't count. Past it, it's closed, so that silent clients don't hold `max_sockets`.
+    pub socket_idle_ms: u64 = 600_000
 }
 
 /// Why serving ended.

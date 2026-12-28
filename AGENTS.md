@@ -51,6 +51,8 @@ The server takes requests from anyone, and the client and `relay` take whatever 
 - `Outboxes.conns` is keyed by connection slot, because `http` doesn't report a connection lost mid-body.
 - What `relay` tells its client of a refusal goes through `upstream_refusal`.
 - `run` calls nothing that `tool_choice` rules out.
+- Every wait has an end: a WebSocket closes after `socket_idle_ms` without a message, and a `Client` gives up on a response after `total_ms`.
+- `Store` keys are only this server's own ids (`new_id`), so `Store.Memory` may use a `Map`.
 - Already safe: JSON nesting stops at 128 levels, `HttpStream` follows no redirects, `retrieve` ids and Mantle regions are allow-listed, `Secret` shows as `<redacted>`.
 
 Memory and worker limits still open are tracked privately by the owner.
