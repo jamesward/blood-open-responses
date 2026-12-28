@@ -303,23 +303,13 @@ priv fn with_headers(c: openresponses.Client, move req: http.ClientRequest, acce
     }
 }
 
-/// Whether `url` is `http:` to anywhere but this machine. Anything unusual in its host counts.
+/// Whether `url` is `http:` to anywhere but this machine, read as `http` reads it to connect. A URL
+/// it can't read counts.
 priv fn in_clear(url: str) -> bool {
-    let lower = url.lower()
-    if lower.starts_with("https://") { return false }
-    if !lower.starts_with("http://") { return true }
-    let end: u64 = 7
-    while end < lower.len() && lower.byte(end) != '/' && lower.byte(end) != '?' && lower.byte(end) != '#' { end += 1 }
-    let host = lower[7..end]
-    for i in 0..host.len() {
-        let b = host.byte(i)
-        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == ':' || b == '[' || b == ']') { return true }
-    }
-    if host.starts_with("[") { return !host.starts_with("[::1]") || !(host.len() == 5 || host.byte(5) == ':') }
-    let name_end: u64 = 0
-    while name_end < host.len() && host.byte(name_end) != ':' { name_end += 1 }
-    let name = host[0..name_end]
-    if name == "localhost" { return false }
+    let u = http.parse_url(url) catch { http.BadUrl { .. } => return true }
+    if u.scheme is .Https { return false }
+    let name = u.host.lower()
+    if name == "localhost" || name == "::1" || name == "[::1]" { return false }
     if !name.starts_with("127.") { return true }
     for i in 0..name.len() {
         let b = name.byte(i)
