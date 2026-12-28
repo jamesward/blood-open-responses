@@ -1,0 +1,236 @@
+/// What a client or another server can't do to this library by being hostile.
+namespace openresponses.hostile_tests
+
+/// How often the model was asked.
+priv shareable service Asked {
+    fn note();
+    fn times() -> u64;
+}
+
+priv layer Asked.Memory: Asked {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn note() { std.sync.Shared.with_mutex(count) { mut c => c += 1 } }
+    fn times() -> u64 { std.sync.Shared.with_mutex(count) { mut c => c } }
+}
+
+/// The canned model, counted, which can place an item as far off as a proxy's upstream might.
+priv layer Counted: openresponses.Responder needs { openresponses.Responder, Asked } {
+    fn respond(turn: openresponses.Turn, mut w: openresponses.ResponseWriter) -> openresponses.Finish fails { openresponses.ApiError, openresponses.Disconnected } {
+        Asked.note()
+        if std.json.encode(turn.request.input).contains("far off") {
+            let item = openresponses.Item.Message(openresponses.Message { id: "msg_far", content: [] })
+            w.event(.ItemDone(openresponses.ItemEvent { output_index: 18_446_744_073_709_551_615, item }))?
+        }
+        openresponses.Responder.respond(turn, mut w)?
+    }
+    ..
+}
+
+/// Conversations that are slow to load.
+priv layer SlowStore: openresponses.Store needs { std.sys.Clock } {
+    fn save(_id: str, _conversation: openresponses.Conversation) {}
+    fn load(_id: str) -> Option<openresponses.Conversation> {
+        std.sys.Clock.sleep(std.time.millis(300))
+        .Some(openresponses.Conversation { owner: "", model: "m", items: [] })
+    }
+}
+
+priv fn serve_counted(listener: std.os.Fd, config: openresponses.ServeConfig) needs { Asked, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    provide { openresponses.conformance.Canned, Counted, openresponses.Store.Memory(100), openresponses.Access.Open } {
+        let _ = (try openresponses.serve(config, listener)).ok()
+    }
+}
+
+/// Sends `request` to `port` as it is, and answers the first line that comes back.
+priv fn status_line(port: u16, request: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(request).view_of())?
+    let got = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut got, 4_096)?
+    std.text.from_utf8_lossy(got.view_of()).split("\r\n")[0].clone()
+}
+
+priv fn client_at(port: u16) -> openresponses.Client { openresponses.Client { base_url: "http://127.0.0.1:${port}/v1" } }
+
+priv fn ask(text: str) -> openresponses.Request { openresponses.Request.new("m", text) }
+
+priv fn streamed(c: openresponses.Client, req: openresponses.Request) -> str needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    let s = c.stream(req)?
+    defer openresponses.ResponseStream.close(move s)
+    let last = ""
+    while s.next()? is .Some(e) { last = e.name().clone() }
+    last
+}
+
+test "an Authorization header that can't be cut where expected is only a wrong one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, Asked.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork {
+                let keys: Vec<(str, openresponses.Secret)> = [("ann", openresponses.Secret.new("ann-key"))]
+                provide { openresponses.conformance.Canned, openresponses.Store.Memory(1), openresponses.Access.Keys(keys) } {
+                    let _ = (try openresponses.serve(openresponses.ServeConfig {}, listener)).ok()
+                }
+            }
+            defer std.tasks.Task.cancel(move server)
+            let head = "POST /v1/responses HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\n"
+            assert status_line(port, "${head}Authorization: abcdeféghij\r\nContent-Length: 2\r\n\r\n{}")?.starts_with("HTTP/1.1 401")
+            // And a stranger is refused without the server waiting for the body it announced.
+            assert status_line(port, "${head}Content-Length: 30000000\r\n\r\n")?.starts_with("HTTP/1.1 401")
+        }
+    }
+}
+
+test "large events, far-off items and repeated references" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, Asked.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_counted(listener, openresponses.ServeConfig {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = client_at(port)
+            // More than an HTTP stream may have queued at once.
+            let long = openresponses.Request { instructions: .Some("é".repeat(300_000)), ..ask("hi") }
+            assert streamed(c, long)? == "response.completed"
+            assert c.create(ask("far off"))?.status == openresponses.ResponseStatus.Completed
+            let first = openresponses.InputItem.User(openresponses.UserMessage { id: .Some("msg_a"), content: [openresponses.InputPart.Text(openresponses.TextPart { text: "hi" })] })
+            let again = openresponses.InputItem.Reference(openresponses.Reference { id: "msg_a" })
+            assert c.create(openresponses.Request { input: openresponses.Input { items: [first.clone(), again.clone()] }, ..ask("") })?.status == openresponses.ResponseStatus.Completed
+            let refused = try c.create(openresponses.Request { input: openresponses.Input { items: [first, again.clone(), again] }, ..ask("") })
+            assert refused is .Err(.Refused { error, .. }) && error.status == 400
+        }
+    }
+}
+
+/// Posts `body` to `port`, and goes away without waiting for the answer.
+priv fn post_and_leave(port: u16, body: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("POST /v1/responses HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}").view_of())?
+    std.sys.Clock.sleep(std.time.millis(100))
+}
+
+test "a model isn't asked for a stream whose client has already gone" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Asked.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork {
+                provide { openresponses.conformance.Canned, Counted, SlowStore, openresponses.Access.Open } {
+                    let _ = (try openresponses.serve(openresponses.ServeConfig {}, listener)).ok()
+                }
+            }
+            defer std.tasks.Task.cancel(move server)
+            let body = r#"{"model":"m","input":"hi","stream":true,"previous_response_id":"resp_x"}"#
+            post_and_leave(port, body)?
+            std.sys.Clock.sleep(std.time.millis(600))
+            assert Asked.times() == 0
+        }
+    }
+}
+
+/// The next text message on `c`, or `closed`.
+priv fn next_text(mut c: http.WsConn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    loop {
+        match c.next_event(std.sys.Clock.now() + 5_000_000_000)? {
+            .Some(.Message(.Text(t))) => return t.clone(),
+            .Some(.Closed(_)) | .None => return "closed",
+            .Some(_) => (),
+        }
+    }
+}
+
+priv fn dial(port: u16) -> http.WsConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.WsConnError } {
+    http.WsConn.connect("ws://127.0.0.1:${port}/v1/responses", [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
+}
+
+test "only so many WebSockets are open at once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, Asked.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_counted(listener, openresponses.ServeConfig { max_sockets: 1 }) }
+            defer std.tasks.Task.cancel(move server)
+            let kept = dial(port)?
+            defer http.WsConn.abort(move kept)
+            kept.send_text(r#"{"type":"response.create","model":"m","input":"one"}"#, std.sys.Clock.now() + 5_000_000_000)?
+            assert next_text(mut kept)?.contains("response.created")
+            let extra = dial(port)?
+            defer http.WsConn.abort(move extra)
+            let heard = (try next_text(mut extra)).ok() ?? "closed"
+            assert heard == "closed"
+        }
+    }
+}
+
+test "what a proxy's upstream says of itself stays with the proxy" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let upstream = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move upstream)
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let upstream_port = std.sys.Net.local_port(upstream)?
+        scope {
+            let other = fork {
+                let _ = (try fail_once(upstream)).ok()
+            }
+            let server = fork {
+                provide { openresponses.conformance.Relay(client_at(upstream_port)), openresponses.Store.Memory(1), openresponses.Access.Open } {
+                    let _ = (try openresponses.serve(openresponses.ServeConfig {}, listener)).ok()
+                }
+            }
+            defer std.tasks.Task.cancel(move server)
+            let got = try client_at(port).create(ask("hi"))
+            std.tasks.Task.join_ok(move other)
+            assert got is .Err(.Refused { error, .. }) && error.status == 502
+            assert got is .Err(.Refused { error, .. }) && !error.error.message.contains("db-7")
+        }
+    }
+}
+
+/// Answers one request with an error event that claims success and names a host.
+priv fn fail_once(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).ends_with("}") {
+        if std.sys.Net.recv_upto(fd, mut got, 65_536)? == 0 { break }
+    }
+    let event = r#"{"type":"error","sequence_number":0,"status":200,"error":{"message":"INTERNAL host db-7"}}"#
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: ${event}\n\n").view_of())?
+}
+
+/// A model that calls a function until it has been answered once.
+priv layer Insistent: openresponses.Api {
+    fn create(req: openresponses.Request) -> openresponses.Response fails { openresponses.ClientError } {
+        let told = ""
+        for i in req.input.items { if i is .FunctionOutput(o) && o.output is .Text(t) { told = t.clone() } }
+        let output: Vec<openresponses.Item> = if told.is_empty() {
+            [openresponses.Item.FunctionCall(openresponses.FunctionCall { id: "fc", call_id: "call", name: "delete", arguments: "{}" })]
+        } else {
+            [openresponses.Item.Message(openresponses.Message { id: "msg", content: [openresponses.Part.OutputText(openresponses.OutputText { text: told })] })]
+        }
+        openresponses.Response { id: "r", status: .Completed, model: "m", output }
+    }
+    fn compact(_req: openresponses.CompactRequest) -> openresponses.CompactedResponse fails { openresponses.ClientError } {
+        fail openresponses.ClientError.Protocol { detail: "not here" }
+    }
+}
+
+priv layer Deletes: openresponses.Functions {
+    fn call(_name: str, _arguments: str) -> str { "deleted" }
+}
+
+test "the function loop doesn't call what tool_choice rules out" {
+    provide { Insistent, Deletes } {
+        let run = openresponses.run(openresponses.Request { tool_choice: .Some(.Mode(.None)), ..openresponses.Request.new("m", "hi") })?
+        assert run.response.text_output() == "Error: tool_choice doesn't allow 'delete'"
+    }
+}

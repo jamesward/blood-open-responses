@@ -27,12 +27,17 @@ priv struct SocketState {
     opened: u64
     /// Close once `tx` is sent.
     closing: bool = false
+    /// When to close even if `tx` isn't, once `closing`.
+    close_by: u64 = 0
     /// Nothing more to do but close the descriptor.
     dead: bool = false
 }
 
 /// The most requests a connection may have waiting.
 priv const MAX_WAITING: u64 = 64
+
+/// How long a closing connection has to take what is left to send.
+priv const CLOSE_NS: u64 = 10_000_000_000
 
 /// Holds the sockets that arrive until `jobs` closes.
 priv fn serve_sockets(config: openresponses.ServeConfig, arrivals: std.sync.Channel<Arrival>, jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -46,7 +51,7 @@ priv fn serve_sockets(config: openresponses.ServeConfig, arrivals: std.sync.Chan
         let _ = arrivals.drain(mut arrived)
         for a in arrived {
             let state = SocketState { fd: a.fd, owner: a.owner.clone(), rx: a.buffered.clone(), opened: std.sys.Clock.now() }
-            if watch_socket(mut poll, a.fd) { read_messages(mut state, config) } else { state.dead = true }
+            if sockets.len() < config.max_sockets && watch_socket(mut poll, a.fd) { read_messages(mut state, config) } else { state.dead = true }
             sockets.push(state)
         }
         let i: u64 = 0
@@ -119,7 +124,8 @@ priv fn read_socket(mut s: SocketState, config: openresponses.ServeConfig) needs
     let _ = std.os.into_raw(move fd)
     match got {
         .Ok(0) => s.dead = true,
-        .Ok(_) => read_messages(mut s, config),
+        // Nothing more is read once closing, so it isn't kept either.
+        .Ok(_) => if s.closing { s.rx = std.bytes.Bytes.new() } else { read_messages(mut s, config) },
         .Err(e) => if !would_block(e) { s.dead = true },
     }
 }
@@ -163,7 +169,9 @@ priv fn read_frame(mut s: SocketState, frame: http.WsFrame, max: u64) {
                 return
             }
             let text = std.bytes.to_str(whole.view_of()) catch { std.Malformed { .. } => return close_socket(mut s, http.WS_CLOSE_INVALID_PAYLOAD) }
-            if s.waiting.len() >= MAX_WAITING { return close_socket(mut s, http.WS_CLOSE_POLICY_VIOLATION) }
+            let queued: u64 = 0
+            for w in s.waiting { queued += w.len() }
+            if s.waiting.len() >= MAX_WAITING || (!s.waiting.is_empty() && queued + text.len() > max) { return close_socket(mut s, http.WS_CLOSE_POLICY_VIOLATION) }
             s.waiting.push(text)
         },
         _ => close_socket(mut s, http.WS_CLOSE_UNSUPPORTED_DATA),
@@ -212,7 +220,10 @@ priv fn step_socket(mut s: SocketState, config: openresponses.ServeConfig, jobs:
         }
     }
     flush_socket(mut s)
-    if s.closing && s.sent == s.tx.len() { s.dead = true }
+    if s.closing {
+        if s.close_by == 0 { s.close_by = std.sys.Clock.now() + CLOSE_NS }
+        if s.sent == s.tx.len() || std.sys.Clock.now() >= s.close_by { s.dead = true }
+    }
 }
 
 /// Sends as much as the connection takes.
@@ -230,6 +241,12 @@ priv fn flush_socket(mut s: SocketState) needs { std.sys.Net } {
     let _ = std.os.into_raw(move fd)
     if s.sent == s.tx.len() && s.sent > 0 && !s.closing {
         s.tx = std.bytes.Bytes.new()
+        s.sent = 0
+    } else if s.sent >= 1_048_576 && s.sent >= s.tx.len() / 2 && !s.closing {
+        // A reader that never quite catches up mustn't keep what it has had.
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(s.tx.view_of()[s.sent..s.tx.len()])
+        s.tx = rest
         s.sent = 0
     }
     if s.tx.len() - s.sent > MAX_OUTBOX { s.dead = true }

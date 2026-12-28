@@ -38,3 +38,18 @@ Follow the `zen-of-projects` Skill (its "Blood Projects" section); this file rec
 ## Exceptions
 
 `blood-lint.json` allows `unwired_export` (the conformance program makes lint treat this library as a binary, and its public API is the product) and `sleep_in_test` (the tests that sleep wait for real connections to close, which a test clock would skip).
+
+## Hostile input
+
+The server takes requests from anyone, and the client and `relay` take whatever another server says. `hostile_tests.blood` holds these; keep them true:
+
+- Nothing from the network is sliced or added to without a check: a `trap` ends the whole process.
+- A request is let in (`admit`) in `check_head`, before its body is read.
+- An item reference is used once per request.
+- `pull` hands `http` at most `MAX_PULL` bytes: it closes a stream with more than 256 KiB queued.
+- `Outboxes.conns` is keyed by connection slot, because `http` doesn't report a connection lost mid-body.
+- What `relay` tells its client of a refusal goes through `upstream_refusal`.
+- `run` calls nothing that `tool_choice` rules out.
+- Already safe: JSON nesting stops at 128 levels, `HttpStream` follows no redirects, `retrieve` ids and Mantle regions are allow-listed, `Secret` shows as `<redacted>`.
+
+Memory and worker limits still open are tracked privately by the owner.
