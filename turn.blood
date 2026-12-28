@@ -41,12 +41,20 @@ priv fn whole_input(earlier: Option<openresponses.Conversation>, new: openrespon
         .Some(c) => c.items.clone(),
         .None => Vec.new<openresponses.InputItem>(),
     }
+    // Where each id is, the first time.
+    let places: Map<str, u64> = Map.new()
+    for i in 0..items.len() {
+        if items[i].id() is .Some(id) && !places.contains(id) { places.insert(id.clone(), i) }
+    }
+    // Once each, or a small request could name a large item over and over and fill the memory.
+    let referenced: Set<str> = Set.new()
     for item in new.items {
         if item is .Reference(r) {
-            let at = items.find_index({ i => i.id() == .Some(r.id.clone()) })
-            let .Some(i) = at else { fail openresponses.ApiError.not_found("Item with id '${r.id}' not found in the conversation.", .Some("input")) }
+            let .Some(i) = places.get_cloned(r.id) else { fail openresponses.ApiError.not_found("Item with id '${r.id}' not found in the conversation.", .Some("input")) }
+            if !referenced.insert(r.id.clone()) { fail openresponses.ApiError.invalid("Item with id '${r.id}' is referenced more than once.", .Some("input")) }
             items.push(items[i].clone())
         } else {
+            if item.id() is .Some(id) && !places.contains(id) { places.insert(id.clone(), items.len()) }
             items.push(item.clone())
         }
     }

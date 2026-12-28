@@ -191,6 +191,8 @@ A `Responder` writes its answer once, and the client gets it as JSON, as an even
 - When the client goes away, the next write fails with `Disconnected`.
 - `Access` names who sent a request, and nobody can go on from somebody else's response. `Access.Open` lets anyone in.
 - Requests from web pages are refused unless their origin is in `ServeConfig.allowed_origins`.
+- A request may refer to an item only once. At most `ServeConfig.max_sockets` WebSockets are open at once.
+- `Access.check` is asked before a request's body is read, and again to answer it.
 - `/responses/compact` works once `Responder.compact` is written.
 
 Not supported: `background` responses, and TLS, which is for a proxy in front.

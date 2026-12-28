@@ -68,8 +68,9 @@ priv enum Format { Sse, Json }
 priv struct Outboxes {
     boxes: Map<u64, Outbox> = Map.new()
     next: u64 = 1
-    /// The stream each HTTP connection has.
-    conns: Map<u64, u64> = Map.new()
+    /// The HTTP connection in each of the server's slots, and its stream, or 0. By slot, so that
+    /// there are never more than there are slots: a connection lost mid-request isn't reported.
+    conns: Map<u64, (u64, u64)> = Map.new()
     /// Who is upgrading to a WebSocket on each connection.
     upgrades: Map<u64, str> = Map.new()
 }
@@ -78,6 +79,9 @@ priv struct Outbox {
     messages: Vec<str> = []
     /// Their size, for `MAX_OUTBOX`.
     size: u64 = 0
+    /// The first message an HTTP stream hasn't sent, and how much of it has gone.
+    first: u64 = 0
+    taken: u64 = 0
     ended: bool = false
     /// Once ended, what a WebSocket remembers.
     last: Option<LastTurn> = .None
@@ -124,6 +128,70 @@ priv fn take_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64) 
         let found = b.boxes.remove(stream)
         if found is .Some(box) && !box.ended { b.boxes.insert(stream, Outbox {}) }
         found
+    }
+}
+
+/// Notes a request on connection `conn` in `slot`.
+priv fn open_conn(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, slot: u64, conn: u64) {
+    std.sync.Shared.with_mutex(boxes) { mut b => b.conns.insert(slot, (conn, 0)) }
+}
+
+/// Opens a box for the stream of connection `conn` in `slot`, unless that has closed.
+priv fn open_conn_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, slot: u64, conn: u64) -> Option<u64> {
+    std.sync.Shared.with_mutex(boxes) { mut b =>
+        if b.conns.get_cloned(slot) is .Some((at, _)) && at == conn {
+            let id = b.next
+            b.next += 1
+            b.boxes.insert(id, Outbox {})
+            b.conns.insert(slot, (conn, id))
+            Option<u64>.Some(id)
+        } else {
+            Option<u64>.None
+        }
+    }
+}
+
+/// Forgets connection `conn` in `slot`, which has closed, and its stream.
+priv fn close_conn(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, slot: u64, conn: u64) {
+    std.sync.Shared.with_mutex(boxes) { mut b =>
+        if b.conns.get_cloned(slot) is .Some((at, stream)) && at == conn {
+            let _ = b.conns.remove(slot)
+            let _ = b.boxes.remove(stream)
+        }
+    }
+}
+
+/// The most an HTTP stream sends at once: `http` closes one that has too much queued.
+priv const MAX_PULL: u64 = 65_536
+
+/// Moves up to `MAX_PULL` bytes of what waits on `stream` to `out`, for an HTTP stream.
+priv fn pull_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    std.sync.Shared.with_mutex(boxes) { mut b =>
+        let .Some(box) = b.boxes.remove(stream) else { return http.PullStep.Abort }
+        let added: u64 = 0
+        while box.first < box.messages.len() && added < MAX_PULL {
+            // Copies only the part sent: a large message goes out in many pulls.
+            let whole = box.messages[box.first].len()
+            let end = std.num.min(whole, box.taken + (MAX_PULL - added))
+            out.push_str_range(box.messages[box.first], box.taken, end - box.taken)
+            added += end - box.taken
+            box.taken = end
+            if end == whole {
+                box.size -= whole
+                box.first += 1
+                box.taken = 0
+            }
+        }
+        let drained = box.first == box.messages.len()
+        if box.ended && drained { return http.PullStep.Done }
+        // Let go of what has been sent now and then.
+        if drained || box.first > box.messages.len() / 2 {
+            let rest = box.messages.slice(box.first, box.messages.len())
+            box.messages = rest
+            box.first = 0
+        }
+        b.boxes.insert(stream, box)
+        if added == 0 { http.PullStep.Wait } else { http.PullStep.More }
     }
 }
 
@@ -289,7 +357,8 @@ priv fn emit(mut w: openresponses.ResponseWriter, move event: openresponses.Even
 priv fn send(mut w: openresponses.ResponseWriter, move event: openresponses.Event) fails { openresponses.Disconnected } {
     if event is .ItemDone(e) {
         w.done.push((e.output_index, e.item.clone()))
-        w.next_index = std.num.max(w.next_index, e.output_index + 1)
+        // A proxy's upstream says where an item goes, and may say anything.
+        w.next_index = std.num.max(w.next_index, std.u64.saturating_add(e.output_index, 1))
     }
     let n = w.sequence
     w.sequence += 1
@@ -315,13 +384,17 @@ priv fn sse_text(e: openresponses.Event) -> str {
 /// The specification has the server hold a model to `tool_choice`: a call of a function that it
 /// rules out fails the response.
 priv fn check_allowed(r: openresponses.Response, name: str) fails { openresponses.ApiError } {
-    let allowed = match r.tool_choice {
+    if !choice_allows(r.tool_choice, name) { fail openresponses.ApiError.model("the model called '${name}', which tool_choice doesn't allow") }
+}
+
+/// Whether `choice` lets the model call the function `name`.
+priv fn choice_allows(choice: Option<openresponses.ToolChoice>, name: str) -> bool {
+    match choice {
         .Some(.Mode(mode)) => mode != openresponses.ToolMode.None,
         .Some(.Function(f)) => f.name == name,
         .Some(.Allowed(a)) => a.mode != openresponses.ToolMode.None && a.tools.contains(openresponses.AllowedTool.Function(openresponses.FunctionName { name: name.clone() })),
         .Some(.Other(_)) | .None => true,
     }
-    if !allowed { fail openresponses.ApiError.model("the model called '${name}', which tool_choice doesn't allow") }
 }
 
 /// Answers `turn` from the server `client` talks to: a proxy's `Responder.respond`. The whole
@@ -364,7 +437,7 @@ priv fn relay_events(mut s: openresponses.ResponseStream, mut w: openresponses.R
                 }
                 fail failed
             },
-            .Error(e) => fail openresponses.ApiError { status: e.status ?? 500, error: e.error.clone() },
+            .Error(e) => fail upstream_refusal(e.status ?? 500, e.error.clone()),
             _ => w.event(event)?,
         }
     }
@@ -378,11 +451,19 @@ priv fn bad_gateway(message: str) -> openresponses.ApiError {
 /// credentials isn't the client's doing.
 priv fn upstream_error(e: openresponses.ClientError) -> openresponses.ApiError {
     match e {
-        .Refused { kind: .Unauthenticated | .Forbidden, .. } => bad_gateway("the upstream server refused this server's credentials"),
-        .Refused { error, .. } => error.clone(),
+        .Refused { error, .. } => upstream_refusal(error.status, error.error.clone()),
         .Transport { .. } => bad_gateway("the upstream server can't be reached"),
         .Protocol { .. } => bad_gateway("the upstream server's answer isn't valid"),
     }
+}
+
+/// What the client of a proxy is told when the other server answers with `status` and `error`,
+/// over HTTP or in an event. What it says of its own credentials or failures stays here.
+priv fn upstream_refusal(status: u16, move error: openresponses.ErrorBody) -> openresponses.ApiError {
+    if status == 401 || status == 403 { return bad_gateway("the upstream server refused this server's credentials") }
+    if status < 400 || status > 599 { return bad_gateway("the upstream server's answer isn't valid") }
+    if status >= 500 { return openresponses.ApiError { status, error: openresponses.ErrorBody { kind: .Some(.Server), message: "the upstream server failed" } } }
+    openresponses.ApiError { status, error }
 }
 
 /// The response as it began.

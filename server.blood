@@ -16,6 +16,9 @@ pub struct openresponses.ServeConfig {
     pub allowed_origins: Vec<str> = []
     /// The most connections open at once. Past it, new ones wait.
     pub max_connections: u64 = 4_096
+    /// The most WebSockets open at once, which `max_connections` doesn't count. Past it, new ones
+    /// are closed.
+    pub max_sockets: u64 = 1_024
     /// The largest request, or WebSocket message.
     pub max_body: u64 = 33_554_432
     /// How long an idle keep-alive connection stays open.
@@ -166,6 +169,18 @@ priv layer HttpExchange(config: openresponses.ServeConfig, arrivals: std.sync.Ch
         b.add_with_plan(.Get, "${config.base}/responses", GET_RESPONSES, http.BodyPlan.Buffer {})?
         b.add_with_plan(.Post, "${config.base}/responses/compact", POST_COMPACT, http.BodyPlan.Worker {})?
     }
+    /// Refuses a request before its body is read, so that only those let in can make the server
+    /// hold one.
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let posted = req.method() is .Post && (meta.route_id == POST_RESPONSES || meta.route_id == POST_COMPACT)
+        if !posted { return .Proceed }
+        let _ = admit(config, req) catch {
+            e => return .Reply(json_response(e.status, std.json.encode(ErrorEnvelope { error: e.error.clone() }))),
+        }
+        // `on_close` takes this away, so that a stream isn't begun for a client that has left.
+        open_conn(boxes, meta.conn_id.slot.to_u64(), meta.conn_id.raw())
+        .Proceed
+    }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id != GET_RESPONSES || !(req.method() is .Get) {
             if meta.match_status == 405 { return refuse(openresponses.ApiError { status: 405, error: openresponses.ErrorBody { kind: .Some(.InvalidRequest), message: "Method not allowed." } }) }
@@ -184,14 +199,10 @@ priv layer HttpExchange(config: openresponses.ServeConfig, arrivals: std.sync.Ch
         .None
     }
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
-        let .Some(box) = take_box(boxes, flight.raw()) else { return .Abort }
-        for m in box.messages { out.push_str(m) }
-        if box.ended { .Done } else if box.messages.is_empty() { .Wait } else { .More }
+        pull_box(boxes, flight.raw(), mut out)
     }
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        std.sync.Shared.with_mutex(boxes) { mut b =>
-            if b.conns.remove(meta.conn_id.raw()) is .Some(stream) { let _ = b.boxes.remove(stream) }
-        }
+        close_conn(boxes, meta.conn_id.slot.to_u64(), meta.conn_id.raw())
     }
 }
 
@@ -222,8 +233,7 @@ priv fn answer_post(config: openresponses.ServeConfig, meta: http.RequestMeta, r
             .Gone => http.Outcome.Abort,
         }
     }
-    let stream = open_box(boxes)
-    std.sync.Shared.with_mutex(boxes) { mut b => b.conns.insert(meta.conn_id.raw(), stream) }
+    let .Some(stream) = open_conn_box(boxes, meta.conn_id.slot.to_u64(), meta.conn_id.raw()) else { return http.Outcome.Abort }
     let _ = jobs.send(Job.Sse { stream, turn, owner, response })
     http.Outcome.Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(stream) }
 }
@@ -256,7 +266,7 @@ priv fn admit(config: openresponses.ServeConfig, req: http.Request) -> str needs
         fail openresponses.ApiError { status: 403, error: openresponses.ErrorBody { kind: .Some(.InvalidRequest), message: "This origin isn't allowed." } }
     }
     let sent = req.header("authorization") ?? ""
-    let token = if sent.len() > 7 && sent[0..7].lower() == "bearer " { Option<str>.Some(sent[7..sent.len()].trim()) } else { Option<str>.None }
+    let token = if sent.len() > 7 && sent.is_char_boundary(7) && sent[0..7].lower() == "bearer " { Option<str>.Some(sent[7..sent.len()].trim()) } else { Option<str>.None }
     openresponses.Access.check(token)?
 }
 
@@ -273,9 +283,11 @@ priv fn upgrade_head(req: http.Request) -> http.ResponseHead fails { openrespons
     }
 }
 
-priv fn json_reply(status: u16, body: str) -> http.Outcome {
-    http.Outcome.Reply(http.Response { status, content_type: "application/json", headers: "", body: http.Body.Text(body.clone()) })
+priv fn json_response(status: u16, body: str) -> http.Response {
+    http.Response { status, content_type: "application/json", headers: "", body: http.Body.Text(body.clone()) }
 }
+
+priv fn json_reply(status: u16, body: str) -> http.Outcome { http.Outcome.Reply(json_response(status, body)) }
 
 priv fn refuse(e: openresponses.ApiError) -> http.Outcome {
     json_reply(e.status, std.json.encode(ErrorEnvelope { error: e.error.clone() }))

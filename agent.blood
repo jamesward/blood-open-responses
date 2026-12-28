@@ -42,12 +42,17 @@ pub fn openresponses.run(req: openresponses.Request, max_turns: u64 = 10) -> ope
         let calls = if response.status is .Completed { response.function_calls() } else { [] }
         if calls.is_empty() { return openresponses.Run { response, transcript: next.input, turns: turn } }
         for call in calls {
-            let answer = openresponses.Functions.call(call.name, call.arguments) catch {
-                openresponses.FunctionFailed { message } => "Error: ${message}",
+            // The other server is trusted to hold its model to `tool_choice` no more than a model is.
+            let answer = if choice_allows(next.tool_choice, call.name) {
+                openresponses.Functions.call(call.name, call.arguments) catch {
+                    openresponses.FunctionFailed { message } => "Error: ${message}",
+                }
+            } else {
+                "Error: tool_choice doesn't allow '${call.name}'"
             }
             next.input.items.push(openresponses.InputItem.function_output(call.call_id, answer))
         }
-        if !(next.tool_choice is .Some(.Allowed(_))) { next.tool_choice = .None }
+        if !(next.tool_choice is .Some(.Allowed(_)) | .Some(.Mode(.None))) { next.tool_choice = .None }
     }
     fail openresponses.TooManyTurns { limit: max_turns }
 }
