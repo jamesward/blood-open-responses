@@ -192,6 +192,8 @@ A `Responder` writes its answer once, and the client gets it as JSON, as an even
 - `Access` names who sent a request, and nobody can go on from somebody else's response. `Access.Open` lets anyone in.
 - Requests from web pages are refused unless their origin is in `ServeConfig.allowed_origins`.
 - A request may refer to an item only once. At most `ServeConfig.max_sockets` WebSockets are open at once, and one without a message for `socket_idle_ms` (10 minutes) is closed.
+- Request bodies, WebSocket messages and output waiting for a client share `ServeConfig.max_memory` (2 GiB). A request that doesn't fit is refused with `503`.
+- Streams and WebSockets take turns by who asked, as `Access` names them, so one client's many requests don't keep the others waiting. Requests without streaming go to `workers` in the order they come.
 - `Access.check` is asked before a request's body is read, and again to answer it.
 - `/responses/compact` works once `Responder.compact` is written.
 

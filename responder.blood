@@ -64,15 +64,40 @@ priv enum Output {
 @derive(Copy, Eq)
 priv enum Format { Sse, Json }
 
-/// What each stream has yet to send. A box is gone once its client is.
+/// What each stream has yet to send, the memory that the server holds, and the responses waiting
+/// to be written. A box is gone once its client is.
 priv struct Outboxes {
     boxes: Map<u64, Outbox> = Map.new()
     next: u64 = 1
-    /// The HTTP connection in each of the server's slots, and its stream, or 0. By slot, so that
-    /// there are never more than there are slots: a connection lost mid-request isn't reported.
-    conns: Map<u64, (u64, u64)> = Map.new()
+    /// The HTTP connection in each of the server's slots. By slot, so that there are never more
+    /// than there are slots: a connection lost mid-request isn't reported.
+    conns: Map<u64, Conn> = Map.new()
     /// Who is upgrading to a WebSocket on each connection.
     upgrades: Map<u64, str> = Map.new()
+    /// What the HTTP requests let in and the boxes hold, in bytes.
+    held: u64 = 0
+    /// What the WebSockets hold, as their task last counted it.
+    socket_held: u64 = 0
+    /// `ServeConfig.max_memory`.
+    max_memory: u64 = std.u64.MAX
+    /// The responses waiting for a job task, by who asked, the one to go next first.
+    queue: Vec<Waiting> = []
+    /// How many jobs `queue` holds.
+    queued: u64 = 0
+}
+
+/// An HTTP connection's request: the connection, its stream or 0, and what was set aside for it.
+@derive(Copy)
+priv struct Conn {
+    conn: u64
+    stream: u64
+    reserved: u64
+}
+
+/// The jobs of one of those who asked, in order.
+priv struct Waiting {
+    owner: str
+    jobs: Vec<Job>
 }
 
 priv struct Outbox {
@@ -91,6 +116,16 @@ priv struct Outbox {
 /// taken for gone.
 priv const MAX_OUTBOX: u64 = 67_108_864
 
+/// Whether `n` more bytes fit in `max_memory`.
+priv fn has_room(b: Outboxes, n: u64) -> bool {
+    std.u64.saturating_add(std.u64.saturating_add(b.held, b.socket_held), n) <= b.max_memory
+}
+
+/// Takes the box of `stream` away, and what it held.
+priv fn forget_box(mut b: Outboxes, stream: u64) {
+    if b.boxes.remove(stream) is .Some(box) { b.held = std.u64.saturating_sub(b.held, box.size) }
+}
+
 /// Opens a box, and answers its stream.
 priv fn open_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) -> u64 {
     std.sync.Shared.with_mutex(boxes) { mut b =>
@@ -101,12 +136,17 @@ priv fn open_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) -> u64 {
     }
 }
 
-/// Puts `text` in the box of `stream`. Answers `false` once the client has gone.
+/// Puts `text` in the box of `stream`. Answers `false` once the client has gone, or when the
+/// client is so far behind, or the server so full, that it is dropped.
 priv fn put_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64, text: str) -> bool {
     std.sync.Shared.with_mutex(boxes) { mut b =>
         let .Some(box) = b.boxes.remove(stream) else { return false }
-        if box.size + text.len() > MAX_OUTBOX { return false }
+        if box.size + text.len() > MAX_OUTBOX || !has_room(b, text.len()) {
+            b.held = std.u64.saturating_sub(b.held, box.size)
+            return false
+        }
         box.size += text.len()
+        b.held += text.len()
         box.messages.push(text.clone())
         b.boxes.insert(stream, box)
         true
@@ -123,27 +163,41 @@ priv fn end_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64, l
 }
 
 /// Takes what waits on `stream`, and its box when that's the last. `None` when it has no box.
+/// What it held is the WebSocket's to count from here on.
 priv fn take_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64) -> Option<Outbox> {
     std.sync.Shared.with_mutex(boxes) { mut b =>
         let found = b.boxes.remove(stream)
-        if found is .Some(box) && !box.ended { b.boxes.insert(stream, Outbox {}) }
+        if found is .Some(box) {
+            b.held = std.u64.saturating_sub(b.held, box.size)
+            if !box.ended { b.boxes.insert(stream, Outbox {}) }
+        }
         found
     }
 }
 
-/// Notes a request on connection `conn` in `slot`.
-priv fn open_conn(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, slot: u64, conn: u64) {
-    std.sync.Shared.with_mutex(boxes) { mut b => b.conns.insert(slot, (conn, 0)) }
+/// Lets in a request on connection `conn` in `slot`, setting `size` bytes aside for it, if they
+/// fit. The slot's earlier request is over, whether or not that was reported.
+priv fn open_conn(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, slot: u64, conn: u64, size: u64) -> bool {
+    std.sync.Shared.with_mutex(boxes) { mut b =>
+        if b.conns.remove(slot) is .Some(old) {
+            b.held = std.u64.saturating_sub(b.held, old.reserved)
+            forget_box(mut b, old.stream)
+        }
+        if !has_room(b, size) { return false }
+        b.held += size
+        b.conns.insert(slot, Conn { conn, stream: 0, reserved: size })
+        true
+    }
 }
 
 /// Opens a box for the stream of connection `conn` in `slot`, unless that has closed.
 priv fn open_conn_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, slot: u64, conn: u64) -> Option<u64> {
     std.sync.Shared.with_mutex(boxes) { mut b =>
-        if b.conns.get_cloned(slot) is .Some((at, _)) && at == conn {
+        if b.conns.get_cloned(slot) is .Some(c) && c.conn == conn {
             let id = b.next
             b.next += 1
             b.boxes.insert(id, Outbox {})
-            b.conns.insert(slot, (conn, id))
+            b.conns.insert(slot, Conn { stream: id, ..c })
             Option<u64>.Some(id)
         } else {
             Option<u64>.None
@@ -151,12 +205,13 @@ priv fn open_conn_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, slot: u6
     }
 }
 
-/// Forgets connection `conn` in `slot`, which has closed, and its stream.
+/// Forgets connection `conn` in `slot`, whose request is over, and its stream.
 priv fn close_conn(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, slot: u64, conn: u64) {
     std.sync.Shared.with_mutex(boxes) { mut b =>
-        if b.conns.get_cloned(slot) is .Some((at, stream)) && at == conn {
+        if b.conns.get_cloned(slot) is .Some(c) && c.conn == conn {
             let _ = b.conns.remove(slot)
-            let _ = b.boxes.remove(stream)
+            b.held = std.u64.saturating_sub(b.held, c.reserved)
+            forget_box(mut b, c.stream)
         }
     }
 }
@@ -178,6 +233,7 @@ priv fn pull_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64, 
             box.taken = end
             if end == whole {
                 box.size -= whole
+                b.held = std.u64.saturating_sub(b.held, whole)
                 box.first += 1
                 box.taken = 0
             }
@@ -197,7 +253,34 @@ priv fn pull_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64, 
 
 /// Forgets `stream`, whose client has gone.
 priv fn drop_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64) {
-    std.sync.Shared.with_mutex(boxes) { mut b => let _ = b.boxes.remove(stream) }
+    std.sync.Shared.with_mutex(boxes) { mut b => forget_box(mut b, stream) }
+}
+
+/// Puts `job` in line, after the jobs of `owner` already there. Job tasks take turns among those
+/// who asked (`next_job`), so one who asks for many doesn't keep the others waiting for all of them.
+priv fn queue_job(jobs: std.sync.Channel<u8>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, owner: str, move job: Job) {
+    std.sync.Shared.with_mutex(boxes) { mut b =>
+        let i: u64 = 0
+        while i < b.queue.len() && b.queue[i].owner != owner { i += 1 }
+        if i == b.queue.len() { b.queue.push(Waiting { owner: owner.clone(), jobs: [] }) }
+        b.queue[i].jobs.push(move job)
+        b.queued += 1
+    }
+    // One for each job, so that a job task wakes for each.
+    let _ = jobs.send(0)
+}
+
+/// The next job: the first of whoever is first in line, who then goes to the back if they have
+/// more.
+priv fn next_job(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) -> Option<Job> {
+    std.sync.Shared.with_mutex(boxes) { mut b =>
+        if b.queue.is_empty() { return Option<Job>.None }
+        let first = b.queue.remove(0) ?? return Option<Job>.None
+        let job = first.jobs.remove(0) ?? return Option<Job>.None
+        b.queued -= 1
+        if !first.jobs.is_empty() { b.queue.push(first) }
+        Option<Job>.Some(job)
+    }
 }
 
 /// The item being written piece by piece.
