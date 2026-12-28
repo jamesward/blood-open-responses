@@ -106,30 +106,74 @@ test "large events, far-off items and repeated references" {
     }
 }
 
-/// Posts `body` to `port`, and goes away without waiting for the answer.
-priv fn post_and_leave(port: u16, body: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
-    defer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.send(fd, std.bytes.of_str("POST /v1/responses HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}").view_of())?
-    std.sys.Clock.sleep(std.time.millis(100))
+/// The head of a `POST` of `body` to `/v1/responses`.
+priv fn post_text(body: str) -> str {
+    "POST /v1/responses HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
 }
 
-test "a model isn't asked for a stream whose client has already gone" {
+/// Posts `body` to `port` behind a request that is answered at once, and `ms` after that answer
+/// has come resets the connection, by closing it with the answer unread. Answers whether the
+/// answer came. A clean close (FIN) can't be told from a half-close, so only a reset or a failed
+/// write tells the server that a client has gone.
+priv fn post_and_reset(port: u16, body: str, ms: i64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("GET /nowhere HTTP/1.1\r\nHost: x\r\n\r\n${post_text(body)}").view_of())?
+    let until = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Net.readable(fd)? == 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+    let came = std.sys.Net.readable(fd)? > 0
+    std.sys.Clock.sleep(std.time.millis(ms))
+    came
+}
+
+/// Posts `body` to `port`, closes the sending side, and answers all that comes back.
+priv fn post_half_closed(port: u16, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(post_text(body)).view_of())?
+    std.sys.Net.shutdown_write(fd)?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut got, 65_536)? > 0 {}
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// Serves the counted model with conversations that are slow to load.
+priv fn serve_slow(listener: std.os.Fd) needs { Asked, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    provide { openresponses.conformance.Canned, Counted, SlowStore, openresponses.Access.Open } {
+        let _ = (try openresponses.serve(openresponses.ServeConfig {}, listener)).ok()
+    }
+}
+
+test "a model isn't asked for a stream whose client has reset" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Asked.Memory } {
         let listener = openresponses.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
         scope {
-            let server = fork {
-                provide { openresponses.conformance.Canned, Counted, SlowStore, openresponses.Access.Open } {
-                    let _ = (try openresponses.serve(openresponses.ServeConfig {}, listener)).ok()
-                }
-            }
+            let server = fork { serve_slow(listener) }
             defer std.tasks.Task.cancel(move server)
             let body = r#"{"model":"m","input":"hi","stream":true,"previous_response_id":"resp_x"}"#
-            post_and_leave(port, body)?
+            assert post_and_reset(port, body, 50)?
             std.sys.Clock.sleep(std.time.millis(600))
             assert Asked.times() == 0
+        }
+    }
+}
+
+test "a stream's client that closes its sending side gets the whole stream" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Asked.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_slow(listener) }
+            defer std.tasks.Task.cancel(move server)
+            // The same as a client that closes cleanly and has gone, which the server finds out
+            // only at a write that fails: so the model is asked.
+            let got = post_half_closed(port, r#"{"model":"m","input":"hi","stream":true,"previous_response_id":"resp_x"}"#)?
+            assert got.starts_with("HTTP/1.1 200")
+            assert got.contains("event: response.completed")
+            assert Asked.times() == 1
         }
     }
 }
@@ -551,9 +595,15 @@ test "what a proxy's upstream says of a failure stays with the proxy" {
     }
 }
 
-/// Answers one request with an event stream of `response.in_progress`, which a proxy doesn't pass
-/// on, every 50 ms for 10 s. Answers how long it went on.
-priv fn progress_once(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+/// `response.in_progress`, which a proxy doesn't pass on.
+const PROGRESS: str = r#"{"type":"response.in_progress","sequence_number":0,"response":{"id":"r","object":"response","status":"in_progress","model":"m","output":[]}}"#
+
+/// An event that a proxy passes on.
+const TICK: str = r#"{"type":"x.tick","sequence_number":0}"#
+
+/// Answers one request with an event stream of `event` every 50 ms for 10 s. Answers how long it
+/// went on.
+priv fn events_once(listener: std.os.Fd, event: str) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let fd = std.sys.Net.accept(listener)?
     defer std.sys.Net.close_quiet(move fd)
     let got = std.bytes.Bytes.new()
@@ -561,7 +611,6 @@ priv fn progress_once(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.C
         if std.sys.Net.recv_upto(fd, mut got, 65_536)? == 0 { break }
     }
     let started = std.sys.Clock.now()
-    let event = r#"{"type":"response.in_progress","sequence_number":0,"response":{"id":"r","object":"response","status":"in_progress","model":"m","output":[]}}"#
     std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").view_of())?
     for _ in 0..200 {
         std.sys.Clock.sleep(std.time.millis(50))
@@ -571,7 +620,14 @@ priv fn progress_once(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.C
     (std.sys.Clock.now() - started) / 1_000_000
 }
 
-test "a proxy stops once its client has gone, though nothing has been passed on" {
+/// Serves a proxy for the server on `upstream_port`.
+priv fn serve_proxy(listener: std.os.Fd, upstream_port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks } {
+    provide { openresponses.conformance.Relay(client_at(upstream_port)), openresponses.Store.Memory(1), openresponses.Access.Open } {
+        let _ = (try openresponses.serve(openresponses.ServeConfig {}, listener)).ok()
+    }
+}
+
+test "a proxy stops once its client has reset, though nothing has been passed on" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
         let upstream = openresponses.listen_local(0)?
         defer std.sys.Net.close_quiet(move upstream)
@@ -580,13 +636,30 @@ test "a proxy stops once its client has gone, though nothing has been passed on"
         let port = std.sys.Net.local_port(listener)?
         let upstream_port = std.sys.Net.local_port(upstream)?
         scope {
-            let other = fork { (try progress_once(upstream)).ok() ?? 0 }
-            let server = fork {
-                provide { openresponses.conformance.Relay(client_at(upstream_port)), openresponses.Store.Memory(1), openresponses.Access.Open } {
-                    let _ = (try openresponses.serve(openresponses.ServeConfig {}, listener)).ok()
-                }
-            }
+            let other = fork { (try events_once(upstream, PROGRESS)).ok() ?? 0 }
+            let server = fork { serve_proxy(listener, upstream_port) }
             defer std.tasks.Task.cancel(move server)
+            let came = try post_and_reset(port, r#"{"model":"m","input":"hi","stream":true}"#, 300)
+            let lasted = std.tasks.Task.join_ok(move other)
+            assert came is .Ok(true)
+            assert lasted > 0 && lasted < 5_000
+        }
+    }
+}
+
+test "a proxy stops soon after a write to a client that has gone fails" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let upstream = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move upstream)
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let upstream_port = std.sys.Net.local_port(upstream)?
+        scope {
+            let other = fork { (try events_once(upstream, TICK)).ok() ?? 0 }
+            let server = fork { serve_proxy(listener, upstream_port) }
+            defer std.tasks.Task.cancel(move server)
+            // A clean close: the proxy finds out when it passes on the next event.
             let first = try {
                 let s = client_at(port).stream(ask("hi"))?
                 defer openresponses.ResponseStream.close(move s)
@@ -678,7 +751,7 @@ priv layer Patient: openresponses.Responder needs { Order, std.sys.Clock } {
     }
 }
 
-test "a response without streaming stops once its client has gone" {
+test "a response without streaming stops once its client has reset" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Order.Memory } {
         let listener = openresponses.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
@@ -690,9 +763,31 @@ test "a response without streaming stops once its client has gone" {
                 }
             }
             defer std.tasks.Task.cancel(move server)
-            post_and_leave(port, r#"{"model":"m","input":"hi"}"#)?
+            assert post_and_reset(port, r#"{"model":"m","input":"hi"}"#, 100)?
             std.sys.Clock.sleep(std.time.millis(1_000))
             assert Order.seen() == ["gone"]
+        }
+    }
+}
+
+test "a response without streaming is written whole to a client that closes its sending side" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Order.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork {
+                provide { Patient, openresponses.Store.Memory(1), openresponses.Access.Open } {
+                    let _ = (try openresponses.serve(openresponses.ServeConfig {}, listener)).ok()
+                }
+            }
+            defer std.tasks.Task.cancel(move server)
+            // On the wire this is a clean close too, so a client that has gone cleanly has the
+            // model run to its end: only a reset stops it sooner.
+            let got = post_half_closed(port, r#"{"model":"m","input":"hi"}"#)?
+            assert got.starts_with("HTTP/1.1 200")
+            assert got.contains(r#""status":"completed""#)
+            assert Order.seen() == ["done"]
         }
     }
 }
