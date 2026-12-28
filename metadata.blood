@@ -1,0 +1,124 @@
+/// The key-value pairs a client attaches to a request, which its response repeats.
+namespace openresponses
+
+/// Up to 16 pairs, in the specification's words, kept in the order they came. A key is there once:
+/// one given twice keeps its first place and its last value.
+///
+/// Anyone can choose the keys, so they aren't hashed: a hash without a seed can be made slow by
+/// keys picked to collide, and reading JSON can't draw a seed. A lookup goes through the pairs.
+@derive(Eq)
+pub struct openresponses.Metadata {
+    priv pairs: Vec<openresponses.MetadataPair> = []
+}
+
+/// One key and its value.
+@derive(Eq)
+pub struct openresponses.MetadataPair {
+    pub key: str
+    pub value: str
+}
+
+/// No pairs.
+pub fn openresponses.Metadata.new() -> openresponses.Metadata { openresponses.Metadata {} }
+
+/// The value of `key`, if it has one.
+pub fn openresponses.Metadata.get(m: openresponses.Metadata, key: str) -> Option<str> {
+    for p in m.pairs {
+        if p.key == key { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
+/// Sets `key` to `value`: a new key goes last, an existing one keeps its place.
+pub fn openresponses.Metadata.insert(mut m: openresponses.Metadata, key: str, value: str) {
+    for i in 0..m.pairs.len() {
+        if m.pairs[i].key == key {
+            m.pairs[i].value = value.clone()
+            return
+        }
+    }
+    m.pairs.push(openresponses.MetadataPair { key: key.clone(), value: value.clone() })
+}
+
+pub fn openresponses.Metadata.len(m: openresponses.Metadata) -> u64 { m.pairs.len() }
+
+pub fn openresponses.Metadata.is_empty(m: openresponses.Metadata) -> bool { m.pairs.is_empty() }
+
+/// The pairs, in order.
+pub fn openresponses.Metadata.pairs(m: openresponses.Metadata) -> Vec<openresponses.MetadataPair> { m.pairs.clone() }
+
+impl std.Json for openresponses.Metadata {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        for i in 0..x.pairs.len() {
+            if i > 0 { std.json.put(mut out, mut at, ",") }
+            std.Json.to_json(x.pairs[i].key, mut out, mut at)
+            std.json.put(mut out, mut at, ":")
+            std.Json.to_json(x.pairs[i].value, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> openresponses.Metadata fails { std.json.Bad } { read_metadata(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> openresponses.Metadata fails { std.json.Bad } { read_metadata(bytes, mut at, depth)? }
+    fn absent() -> openresponses.Metadata fails { std.json.Bad } { openresponses.Metadata {} }
+}
+
+/// Reads an object of strings, one token at a time.
+priv fn read_metadata(bytes: [u8], mut at: u64, depth: u64) -> openresponses.Metadata fails { std.json.Bad } {
+    if depth >= std.json.MAX_DEPTH { fail std.json.Bad { at, field: .None, expected: "less nesting", found: std.json.Token.Open } }
+    expect_token(bytes, mut at, .Open, "an object")?
+    let pairs: Vec<openresponses.MetadataPair> = []
+    let before = at
+    if !(std.json.lex(bytes, mut at) is .Close) {
+        at = before
+        loop {
+            let key = std.Json.from_json_at<str>(bytes, mut at, depth + 1)?
+            expect_token(bytes, mut at, .Colon, "':'")?
+            let value = std.Json.from_json_at<str>(bytes, mut at, depth + 1)?
+            pairs.push(openresponses.MetadataPair { key, value })
+            let next = at
+            match std.json.lex(bytes, mut at) {
+                .Comma => continue,
+                .Close => break,
+                found => fail std.json.Bad { at: next, field: .None, expected: "',' or '}'", found },
+            }
+        }
+    }
+    openresponses.Metadata { pairs: without_repeats(move pairs) }
+}
+
+priv fn expect_token(bytes: [u8], mut at: u64, want: std.json.Token, expected: str) fails { std.json.Bad } {
+    let start = at
+    let found = std.json.lex(bytes, mut at)
+    if found != want { fail std.json.Bad { at: start, field: .None, expected: expected.clone(), found } }
+}
+
+/// `pairs` with each key once, at its first place with its last value. Sorting finds the repeats,
+/// so many keys cost `n log n`, whatever they are.
+priv fn without_repeats(move pairs: Vec<openresponses.MetadataPair>) -> Vec<openresponses.MetadataPair> {
+    if pairs.len() < 2 { return pairs }
+    let order: Vec<u64> = []
+    for i in 0..pairs.len() { order.push(i) }
+    order.sort_by { a, b =>
+        match pairs[a].key.cmp(pairs[b].key) {
+            .Equal => a.cmp(b),
+            o => o,
+        }
+    }
+    let gone: Vec<bool> = Vec.filled(pairs.len(), false)
+    let run: u64 = 0
+    for j in 1..order.len() {
+        if pairs[order[j]].key == pairs[order[run]].key {
+            // The first of the run keeps its place and takes this later value.
+            pairs[order[run]].value = pairs[order[j]].value.clone()
+            gone[order[j]] = true
+        } else {
+            run = j
+        }
+    }
+    let kept: Vec<openresponses.MetadataPair> = []
+    for i in 0..pairs.len() {
+        if !gone[i] { kept.push(pairs[i].clone()) }
+    }
+    kept
+}

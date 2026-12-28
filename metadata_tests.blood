@@ -1,0 +1,57 @@
+/// `metadata`, which anyone can fill.
+namespace openresponses.metadata_tests
+
+test "metadata keeps its pairs in order, as sent" {
+    let text = r#"{"model":"m","input":[],"metadata":{"b":"2","a":"1","q\"":"é\n"}}"#
+    let r = std.json.decode<openresponses.Request>(text)?
+    let .Some(m) = r.metadata else { assert false; return }
+    assert m.len() == 3
+    assert m.get("a") == .Some("1")
+    assert m.get("q\"") == .Some("é\n")
+    assert m.get("c") is .None
+    assert std.json.encode(r) == text
+}
+
+test "a key given twice keeps its first place and its last value" {
+    let m = std.json.decode<openresponses.Metadata>(r#"{"a":"1","b":"x","a":"2"}"#)?
+    assert std.json.encode(m) == r#"{"a":"2","b":"x"}"#
+}
+
+test "metadata is built in order" {
+    let m = openresponses.Metadata.new()
+    assert m.is_empty()
+    m.insert("k", "1")
+    m.insert("j", "2")
+    m.insert("k", "3")
+    assert m.pairs() == [openresponses.MetadataPair { key: "k", value: "3" }, openresponses.MetadataPair { key: "j", value: "2" }]
+    assert std.json.encode(openresponses.Metadata.new()) == "{}"
+    assert std.json.decode<openresponses.Metadata>(" { } ")?.is_empty()
+}
+
+test "metadata is an object of strings" {
+    for text in [r#"[]"#, r#"{"a":1}"#, r#"{"a":{"b":"c"}}"#, r#"{"a" "b"}"#, r#"{"a":"b",}"#, r#"{"a":"b""#, r#"{"a":"b"} x"#] {
+        assert (try std.json.decode<openresponses.Metadata>(text)).is_err()
+    }
+    assert std.json.decode<openresponses.Request>(r#"{"metadata":null}"#)?.metadata is .None
+}
+
+test "many keys, all the same or all different, are read in one pass and a sort" {
+    let same = std.bytes.Bytes.new()
+    let different = std.bytes.Bytes.new()
+    same.push_str("{")
+    different.push_str("{")
+    for i in 0..100_000 {
+        if i > 0 {
+            same.push_str(",")
+            different.push_str(",")
+        }
+        same.push_str(r#""k":"v""#)
+        different.push_str("\"k${i}\":\"v\"")
+    }
+    same.push_str("}")
+    different.push_str("}")
+    assert std.json.decode_bytes<openresponses.Metadata>(same.view_of())?.pairs() == [openresponses.MetadataPair { key: "k", value: "v" }]
+    let m = std.json.decode_bytes<openresponses.Metadata>(different.view_of())?
+    assert m.len() == 100_000
+    assert m.pairs()[99_999].key == "k99999"
+}
