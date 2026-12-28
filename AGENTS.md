@@ -46,6 +46,7 @@ The server takes requests from anyone, and the client and `relay` take whatever 
 - Nothing from the network is sliced or added to without a check: a `trap` ends the whole process.
 - A request is let in (`admit`) in `check_head`, before its body is read.
 - An item reference is used once per request.
+- Keys from the network go in a `std.SecureMap` (`id_map`), never a `Map` or `Set`, whose hash is unseeded. `metadata`, which `std.json` decodes into a `Map`, is still open.
 - `pull` hands `http` at most `MAX_PULL` bytes: it closes a stream with more than 256 KiB queued.
 - `Outboxes.conns` is keyed by connection slot, because `http` doesn't report a connection lost mid-body.
 - What `relay` tells its client of a refusal goes through `upstream_refusal`.
