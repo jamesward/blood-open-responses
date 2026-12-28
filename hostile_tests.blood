@@ -453,7 +453,7 @@ test "the function loop makes only so many calls, and none whose answers would g
 test "an API key isn't sent in the clear to another machine" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
         let key = Option<openresponses.Secret>.Some(openresponses.Secret.new("k"))
-        for base_url in ["http://example.com/v1", "HTTP://10.0.0.1:8080/v1", "http://127.0.0.1@example.com/v1", "http://127.0.0.1.example.com/v1", "http://example.com\\@127.0.0.1/v1"] {
+        for base_url in ["http://example.com/v1", "HTTP://10.0.0.1:8080/v1", "http://127.0.0.1@example.com/v1", "http://127.0.0.1.example.com/v1", "http://example.com\\@127.0.0.1/v1", "http://localhost.example.com/v1", "ftp://127.0.0.1/v1"] {
             let got = try openresponses.Client { base_url: base_url.clone(), api_key: key.clone() }.create(ask("hi"))
             assert got is .Err(.Protocol { detail }) && detail.contains("https:")
         }
