@@ -124,7 +124,7 @@ priv fn new_response(turn: openresponses.Turn) -> openresponses.Response needs {
         store: .Some(r.store ?? true),
         background: .Some(false),
         service_tier: .Some(r.service_tier.clone() ?? .Default),
-        metadata: .Some(r.metadata.clone() ?? Map.new()),
+        metadata: .Some(r.metadata.clone() ?? openresponses.Metadata.new()),
         safety_identifier: r.safety_identifier.clone(),
         prompt_cache_key: r.prompt_cache_key.clone(),
     }

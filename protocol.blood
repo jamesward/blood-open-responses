@@ -259,7 +259,7 @@ pub struct openresponses.Request {
     /// Whether the server answers before it's done.
     @std.Json(omit_empty) pub background: Option<bool> = .None
     @std.Json(omit_empty) pub service_tier: Option<openresponses.ServiceTier> = .None
-    @std.Json(omit_empty) pub metadata: Option<Map<str, str>> = .None
+    @std.Json(omit_empty) pub metadata: Option<openresponses.Metadata> = .None
     @std.Json(omit_empty) pub safety_identifier: Option<str> = .None
     @std.Json(omit_empty) pub prompt_cache_key: Option<str> = .None
 }
@@ -373,7 +373,7 @@ pub struct openresponses.Response {
     pub store: Option<bool> = .None
     pub background: Option<bool> = .None
     pub service_tier: Option<openresponses.ServiceTier> = .None
-    pub metadata: Option<Map<str, str>> = .None
+    pub metadata: Option<openresponses.Metadata> = .None
     pub safety_identifier: Option<str> = .None
     pub prompt_cache_key: Option<str> = .None
 }
