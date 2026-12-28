@@ -55,4 +55,5 @@ The server takes requests from anyone, and the client and `relay` take whatever 
 - Everything a client can make the server hold counts towards `max_memory`: `Outboxes.held` (bodies set aside by `open_conn`, and the boxes) and `socket_held` (`socket_size`). A new buffer that a client fills is added there.
 - Streams and WebSockets wait in `Outboxes.queue`, and `next_job` takes turns among owners. Requests without streaming go to `http`'s workers in arrival order.
 - `Store` keys are only this server's own ids (`new_id`), and owners are `Access`'s names, so `Store.Memory` may use a `Map`. It counts conversations as JSON, which is how it keeps them, and one owner's can't push out another's.
+- A `Client` sends its API key over `http:` only to this machine, and reads an event stream's lines itself, up to `max_body`: `http.SseParser` refuses a line over 1 MiB.
 - Already safe: JSON nesting stops at 128 levels, `HttpStream` follows no redirects, `retrieve` ids and Mantle regions are allow-listed, `Secret` shows as `<redacted>`.

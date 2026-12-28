@@ -449,3 +449,58 @@ test "the function loop makes only so many calls, and none whose answers would g
         assert Asked.times() == 10
     }
 }
+
+test "an API key isn't sent in the clear to another machine" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let key = Option<openresponses.Secret>.Some(openresponses.Secret.new("k"))
+        for base_url in ["http://example.com/v1", "HTTP://10.0.0.1:8080/v1", "http://127.0.0.1@example.com/v1", "http://127.0.0.1.example.com/v1", "http://example.com\\@127.0.0.1/v1"] {
+            let got = try openresponses.Client { base_url: base_url.clone(), api_key: key.clone() }.create(ask("hi"))
+            assert got is .Err(.Protocol { detail }) && detail.contains("https:")
+        }
+    }
+}
+
+/// Answers one request with `body`, an event stream.
+priv fn stream_once(listener: std.os.Fd, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).ends_with("}") {
+        if std.sys.Net.recv_upto(fd, mut got, 65_536)? == 0 { break }
+    }
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n${body}").view_of())?
+}
+
+/// The text of what `body` streams, read by a client whose `max_body` is `max`.
+priv fn streamed_text(body: str, max: u64) -> Result<str, openresponses.ClientError> needs { openresponses.ClientIo, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = openresponses.listen_local(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let c = openresponses.Client { max_body: max, ..client_at(std.sys.Net.local_port(listener)?) }
+    scope {
+        let server = fork { let _ = (try stream_once(listener, body)).ok() }
+        let r = try {
+            let s = c.stream(ask("hi"))?
+            defer openresponses.ResponseStream.close(move s)
+            let text = ""
+            while s.next()? is .Some(e) {
+                if e is .TextDelta(d) { text.push(d.delta) }
+            }
+            text
+        }
+        std.tasks.Task.join_ok(move server)
+        r
+    }
+}
+
+test "a stream's events may be longer than a megabyte, up to max_body" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let long = "x".repeat(2_000_000)
+        let delta = "{\"type\":\"response.output_text.delta\",\"sequence_number\":0,\"item_id\":\"i\",\"output_index\":0,\"content_index\":0,\"delta\":\"${long}\",\"logprobs\":[]}"
+        let done = r#"{"type":"response.completed","sequence_number":1,"response":{"id":"r","object":"response","status":"completed","model":"m","output":[]}}"#
+        // A byte order mark, a comment, CR LF line ends, and an event's data over two lines.
+        let body = "\u{feff}: hi\r\nevent: response.output_text.delta\r\ndata: ${delta}\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":0,\"item_id\":\"i\",\r\ndata:\"output_index\":0,\"content_index\":0,\"delta\":\"!\",\"logprobs\":[]}\r\n\r\ndata: ${done}\n\n"
+        assert streamed_text(body, 67_108_864)? == .Ok("${long}!")
+        let small = streamed_text(body, 1_000_000)?
+        assert small is .Err(.Protocol { .. }) || small is .Err(.Transport { .. })
+    }
+}

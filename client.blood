@@ -21,7 +21,7 @@ impl std.Show for openresponses.Secret {
 /// Where a server is, and how to talk to it.
 pub struct openresponses.Client {
     /// The API's base, without a last slash: `https://api.example.com/v1`. `http:` works too, for a
-    /// server nearby.
+    /// server on this machine, or for any server without an `api_key`.
     pub base_url: str
     /// Sent as a bearer token.
     pub api_key: Option<openresponses.Secret> = .None
@@ -35,7 +35,7 @@ pub struct openresponses.Client {
     /// The longest a whole response may take, streamed or not: a server that keeps sending a little
     /// is cut off here. The specification's WebSockets last as long. `0` is no limit.
     pub total_ms: u64 = 3_600_000
-    /// The largest response read.
+    /// The largest response read, and the largest event of a stream.
     pub max_body: u64 = 67_108_864
 }
 
@@ -147,8 +147,23 @@ priv fn is_id(id: str) -> bool {
 /// A response arriving event by event. `close` it when done, finished or not.
 pub linear struct openresponses.ResponseStream {
     priv http: http.HttpStream
-    priv parser: http.SseParser
+    priv lines: SseLines
     priv ended: bool
+}
+
+/// Server-sent events being read. `http.SseParser` refuses a line over 1 MiB, which an event with a
+/// whole response in it can be, so the lines may be as long as `max`.
+priv struct SseLines {
+    max: u64
+    /// What has come, read up to `at`, with no line end before `scan`.
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0
+    scan: u64 = 0
+    /// The last line ended with a CR, which a LF may follow.
+    after_cr: bool = false
+    started: bool = false
+    /// The event's data so far.
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 @derive(std.Json)
@@ -163,7 +178,7 @@ pub fn openresponses.Client.stream(c: openresponses.Client, req: openresponses.R
     let s = open(c, post_request(c, "/responses", body, "text/event-stream")?)?
     let kind = (s.header("content-type") ?? "").lower()
     if s.is_ok() && kind.starts_with("text/event-stream") {
-        return openresponses.ResponseStream { http: s, parser: http.SseParser.new(), ended: false }
+        return openresponses.ResponseStream { http: s, lines: SseLines { max: c.max_body }, ended: false }
     }
     let read = try read_all(mut s)
     let status = s.status()
@@ -182,16 +197,69 @@ pub fn openresponses.Client.stream(c: openresponses.Client, req: openresponses.R
 pub fn openresponses.ResponseStream.next(mut s: openresponses.ResponseStream) -> Option<openresponses.Event> needs { openresponses.ClientIo } fails { openresponses.ClientError } {
     if s.ended { return .None }
     loop {
-        let got = s.http.next_sse(mut s.parser) catch {
-            e => fail openresponses.ClientError.Transport { detail: std.text.show(e) },
-        }
-        let .Some(event) = got else { fail openresponses.ClientError.Protocol { detail: "the stream ended before the response did" } }
-        if event.data.is_empty() { continue }
-        if event.data == "[DONE]" { fail openresponses.ClientError.Protocol { detail: "[DONE] came before the response ended" } }
-        let decoded = decode_event(event.data)?
+        let .Some(data) = next_data(mut s.http, mut s.lines)? else { fail openresponses.ClientError.Protocol { detail: "the stream ended before the response did" } }
+        if data.is_empty() { continue }
+        if data == "[DONE]" { fail openresponses.ClientError.Protocol { detail: "[DONE] came before the response ended" } }
+        let decoded = decode_event(data)?
         if decoded.terminal().is_some() { s.ended = true }
         return .Some(decoded)
     }
+}
+
+/// The data of the next event of `s`, or `None` when it ends first. Only `data` fields count here.
+priv fn next_data(mut s: http.HttpStream, mut l: SseLines) -> Option<str> needs { openresponses.ClientIo } fails { openresponses.ClientError } {
+    loop {
+        if l.after_cr && l.at < l.buf.len() {
+            if l.buf.view_of()[l.at] == '\n' { l.at += 1 }
+            l.scan = std.num.max(l.scan, l.at)
+            l.after_cr = false
+        }
+        let end = std.bytes.find_byte2(l.buf.view_of(), l.scan, l.buf.len(), '\r', '\n')
+        if end == l.buf.len() {
+            l.scan = end
+            if std.u64.saturating_add(end - l.at, l.data.len()) > l.max { fail too_large(l.max) }
+            // Let go of what has been read now and then.
+            if l.at > 0 && l.at >= l.buf.len() / 2 {
+                let rest = std.bytes.Bytes.new()
+                rest.push_bytes(l.buf.view_of()[l.at..l.buf.len()])
+                l.buf = rest
+                l.scan -= l.at
+                l.at = 0
+            }
+            let got = s.next_chunk() catch { e => fail openresponses.ClientError.Transport { detail: std.text.show(e) } }
+            let .Some(chunk) = got else { return .None }
+            l.buf.push_bytes(chunk.view_of())
+            continue
+        }
+        let start = l.at
+        l.after_cr = l.buf.view_of()[end] == '\r'
+        l.at = end + 1
+        l.scan = l.at
+        // A byte order mark may begin the stream.
+        let first = !l.started
+        l.started = true
+        if first && end - start >= 3 && l.buf.view_of()[start] == 0xef && l.buf.view_of()[start + 1] == 0xbb && l.buf.view_of()[start + 2] == 0xbf { start += 3 }
+        if start == end {
+            if l.data.is_empty() { continue }
+            // Without the last line's end.
+            let text = std.bytes.to_str(l.data.view_of()[0..l.data.len() - 1]) catch { _ => fail openresponses.ClientError.Protocol { detail: "an event isn't UTF-8" } }
+            l.data.clear()
+            return .Some(text)
+        }
+        let line = l.buf.view_of()[start..end]
+        // `data` alone, without a colon, is an empty line of data.
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == 4 && line[0] == 'd' && line[1] == 'a' && line[2] == 't' && line[3] == 'a' {
+            let from = if colon + 1 < line.len() && line[colon + 1] == ' ' { colon + 2 } else { colon + 1 }
+            if std.u64.saturating_add(l.data.len(), line.len() - std.num.min(from, line.len()) + 1) > l.max { fail too_large(l.max) }
+            if from < line.len() { l.data.push_bytes(line[from..line.len()]) }
+            l.data.push_byte('\n')
+        }
+    }
+}
+
+priv fn too_large(max: u64) -> openresponses.ClientError {
+    openresponses.ClientError.Protocol { detail: "an event is larger than ${max} bytes, the client's max_body" }
 }
 
 /// Closes the connection, which also tells the server to stop if it hasn't finished.
@@ -219,6 +287,9 @@ priv fn post_request(c: openresponses.Client, path: str, body: str, accept: str)
 }
 
 priv fn with_headers(c: openresponses.Client, move req: http.ClientRequest, accept: str) -> http.ClientRequest fails { openresponses.ClientError } {
+    if c.api_key.is_some() && in_clear(c.base_url) {
+        fail openresponses.ClientError.Protocol { detail: "the API key is only sent over http: to this machine; use https:" }
+    }
     try {
         let r = req.with_header("Accept", accept)?
         // Every request uses its own connection.
@@ -230,6 +301,31 @@ priv fn with_headers(c: openresponses.Client, move req: http.ClientRequest, acce
         // The error names the header, not its value.
         e => fail openresponses.ClientError.Protocol { detail: "invalid header: ${std.text.show(e)}" },
     }
+}
+
+/// Whether `url` is `http:` to anywhere but this machine. Anything unusual in its host counts.
+priv fn in_clear(url: str) -> bool {
+    let lower = url.lower()
+    if lower.starts_with("https://") { return false }
+    if !lower.starts_with("http://") { return true }
+    let end: u64 = 7
+    while end < lower.len() && lower.byte(end) != '/' && lower.byte(end) != '?' && lower.byte(end) != '#' { end += 1 }
+    let host = lower[7..end]
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == ':' || b == '[' || b == ']') { return true }
+    }
+    if host.starts_with("[") { return !host.starts_with("[::1]") || !(host.len() == 5 || host.byte(5) == ':') }
+    let name_end: u64 = 0
+    while name_end < host.len() && host.byte(name_end) != ':' { name_end += 1 }
+    let name = host[0..name_end]
+    if name == "localhost" { return false }
+    if !name.starts_with("127.") { return true }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= '0' && b <= '9') || b == '.') { return true }
+    }
+    false
 }
 
 priv fn open(c: openresponses.Client, req: http.ClientRequest) -> http.HttpStream needs { openresponses.ClientIo } fails { openresponses.ClientError } {

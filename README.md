@@ -43,7 +43,8 @@ fn haiku(client: openresponses.Client, model: str) -> str needs { openresponses.
 ```
 
 A client is `openresponses.Client { base_url: "https://…/v1", api_key: .Some(openresponses.Secret.new(key)) }`. Provide
-`http.DnsLookup`, and `http.tls.Live` for `https:` or `http.TlsNone` for `http:` only.
+`http.DnsLookup`, and `http.tls.Live` for `https:` or `http.TlsNone` for `http:` only. An API key goes over `http:` only
+to this machine (`localhost`, `127.0.0.1`, `[::1]`).
 
 A request has every field of the specification. To go on from a response, set `previous_response_id`, or with
 `store: .Some(false)` append `response.to_input()` to the input and send it all again.
