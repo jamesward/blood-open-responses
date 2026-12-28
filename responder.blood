@@ -170,13 +170,14 @@ priv fn pull_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64, 
         let .Some(box) = b.boxes.remove(stream) else { return http.PullStep.Abort }
         let added: u64 = 0
         while box.first < box.messages.len() && added < MAX_PULL {
-            let message = box.messages[box.first].clone()
-            let end = std.num.min(message.len(), box.taken + (MAX_PULL - added))
-            out.push_bytes(std.bytes.of_str(message).view_of()[box.taken..end])
+            // Copies only the part sent: a large message goes out in many pulls.
+            let whole = box.messages[box.first].len()
+            let end = std.num.min(whole, box.taken + (MAX_PULL - added))
+            out.push_str_range(box.messages[box.first], box.taken, end - box.taken)
             added += end - box.taken
             box.taken = end
-            if end == message.len() {
-                box.size -= message.len()
+            if end == whole {
+                box.size -= whole
                 box.first += 1
                 box.taken = 0
             }
