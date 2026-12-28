@@ -21,6 +21,11 @@ pub struct openresponses.ServeConfig {
     pub max_sockets: u64 = 1_024
     /// The largest request, or WebSocket message.
     pub max_body: u64 = 33_554_432
+    /// The most bytes that requests and what is yet to be sent may take at once: HTTP bodies, from
+    /// their head on (`max_body` for one of unknown length), WebSockets' messages, and output
+    /// waiting for a client. Past it, a request is refused with `503`, a WebSocket that needs more
+    /// is closed, and a stream that needs more is dropped.
+    pub max_memory: u64 = 2_147_483_648
     /// How long an idle keep-alive connection stays open.
     pub idle_ms: u64 = 30_000
     /// How long a WebSocket may stay open.
@@ -76,11 +81,12 @@ priv enum Job {
 /// Serves on `listener` until the enclosing task scope is cancelled. The listener stays the
 /// caller's.
 pub fn openresponses.serve(config: openresponses.ServeConfig, listener: std.os.Fd) needs { openresponses.Serving, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { openresponses.ServeError } {
-    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    // A doorbell: the jobs themselves wait in `Outboxes.queue`.
+    let jobs: std.sync.Channel<u8> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move jobs)
     let arrivals: std.sync.Channel<Arrival> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move arrivals)
-    let boxes = std.sync.Shared.new_mutex<Outboxes>(Outboxes {})
+    let boxes = std.sync.Shared.new_mutex<Outboxes>(Outboxes { max_memory: config.max_memory })
     defer std.sync.Shared.release_mutex(move boxes)
     // Half of the threads at most, so that streams have some whatever the machine.
     let workers = std.num.max(1, std.num.min(config.workers, http.WorkerPool.max_workers() / 2))
@@ -132,7 +138,7 @@ priv layer CancelTicker: http.Ticker {
 
 /// `n` tasks that write responses. `std.tasks.run_workers` runs `RUN_GROUP` at once, so it is
 /// nested, which gives up to `RUN_GROUP * RUN_GROUP`.
-priv fn run_jobs(jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, n: u64) needs { openresponses.Serving, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn run_jobs(jobs: std.sync.Channel<u8>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, n: u64) needs { openresponses.Serving, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let total = std.num.min(n, RUN_GROUP * RUN_GROUP)
     let _ = std.tasks.run_workers((total + RUN_GROUP - 1) / RUN_GROUP) { group =>
         let _ = std.tasks.run_workers(std.num.min(RUN_GROUP, total - group * RUN_GROUP)) { _ => job_loop(jobs, boxes) }
@@ -140,14 +146,15 @@ priv fn run_jobs(jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mu
 }
 
 /// Runs jobs until `jobs` closes or the scope is cancelled.
-priv fn job_loop(jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) needs { openresponses.Serving, std.sys.Clock, std.sys.Random } {
+priv fn job_loop(jobs: std.sync.Channel<u8>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) needs { openresponses.Serving, std.sys.Clock, std.sys.Random } {
     loop {
         if std.tasks.scope_cancelled() { return }
         let r = jobs.recv_timeout(250_000_000)
-        let .Ok(job) = move r else {
+        if r.is_err() {
             if jobs.is_closed() { return }
             continue
         }
+        let .Some(job) = next_job(boxes) else { continue }
         match move job {
             .Sse { stream, turn, owner, response } => {
                 let output = Output.Stream { stream, format: .Sse, boxes: boxes.share() }
@@ -181,7 +188,9 @@ priv layer HttpExchange(config: openresponses.ServeConfig, arrivals: std.sync.Ch
             e => return .Reply(json_response(e.status, std.json.encode(ErrorEnvelope { error: e.error.clone() }))),
         }
         // `on_close` takes this away, so that a stream isn't begun for a client that has left.
-        open_conn(boxes, meta.conn_id.slot.to_u64(), meta.conn_id.raw())
+        if !open_conn(boxes, meta.conn_id.slot.to_u64(), meta.conn_id.raw(), body_size(config, req)) {
+            return .Reply(json_response(503, std.json.encode(ErrorEnvelope { error: busy().error.clone() })))
+        }
         .Proceed
     }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -210,13 +219,13 @@ priv layer HttpExchange(config: openresponses.ServeConfig, arrivals: std.sync.Ch
 }
 
 /// The worker pool's side: everything about a `POST`, except writing an event stream.
-priv layer HttpWorker(config: openresponses.ServeConfig, jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>): http.WorkerHandler needs { openresponses.Serving, std.sys.Clock, std.sys.Random } {
+priv layer HttpWorker(config: openresponses.ServeConfig, jobs: std.sync.Channel<u8>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>): http.WorkerHandler needs { openresponses.Serving, std.sys.Clock, std.sys.Random } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         answer_post(config, meta, req, jobs, boxes) catch { e => refuse(e) }
     }
 }
 
-priv fn answer_post(config: openresponses.ServeConfig, meta: http.RequestMeta, req: http.Request, jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) -> http.Outcome needs { openresponses.Serving, std.sys.Clock, std.sys.Random } fails { openresponses.ApiError } {
+priv fn answer_post(config: openresponses.ServeConfig, meta: http.RequestMeta, req: http.Request, jobs: std.sync.Channel<u8>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) -> http.Outcome needs { openresponses.Serving, std.sys.Clock, std.sys.Random } fails { openresponses.ApiError } {
     let owner = admit(config, req)?
     let kind = (req.header("content-type") ?? "").lower()
     // A page can send other types without the browser asking the server first.
@@ -237,7 +246,7 @@ priv fn answer_post(config: openresponses.ServeConfig, meta: http.RequestMeta, r
         }
     }
     let .Some(stream) = open_conn_box(boxes, meta.conn_id.slot.to_u64(), meta.conn_id.raw()) else { return http.Outcome.Abort }
-    let _ = jobs.send(Job.Sse { stream, turn, owner, response })
+    queue_job(jobs, boxes, owner, Job.Sse { stream, turn, owner: owner.clone(), response })
     http.Outcome.Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(stream) }
 }
 
@@ -261,6 +270,17 @@ priv fn compact(body: str, owner: str) -> openresponses.CompactedResponse needs 
     let done = openresponses.Responder.compact(openresponses.CompactTurn { model: req.model.clone(), input, request: req })?
     let item = openresponses.Item.Compaction(openresponses.Compaction { id: new_id("cmp")?, encrypted_content: done.encrypted_content })
     openresponses.CompactedResponse { id: new_id("resp")?, created_at: unix_seconds(), output: [item], usage: done.usage }
+}
+
+/// What a request's body may take: what its head says, or as much as is allowed.
+priv fn body_size(config: openresponses.ServeConfig, req: http.Request) -> u64 {
+    let said = std.num.parse_u64(req.header("content-length") ?? "") ?? config.max_body
+    std.num.min(said, config.max_body)
+}
+
+/// The refusal of a request that doesn't fit in `max_memory`.
+priv fn busy() -> openresponses.ApiError {
+    openresponses.ApiError { status: 503, error: openresponses.ErrorBody { kind: .Some(.Server), message: "The server is busy. Try again later." } }
 }
 
 /// Who sent `req`, if they may use the server.

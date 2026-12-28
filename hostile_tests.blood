@@ -291,3 +291,101 @@ test "a WebSocket without messages is closed" {
         }
     }
 }
+
+test "a request that doesn't fit in max_memory is refused, and what a request held is given back" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, Asked.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_counted(listener, openresponses.ServeConfig { max_memory: 50_000 }) }
+            defer std.tasks.Task.cancel(move server)
+            let c = client_at(port)
+            let big = try c.create(ask("x".repeat(60_000)))
+            assert big is .Err(.Refused { error, .. }) && error.status == 503
+            assert Asked.times() == 0
+            // Twice what fits at once, one after another.
+            for _ in 0..10 {
+                assert c.create(ask("y".repeat(5_000)))?.status == .Completed
+                assert streamed(c, ask("z".repeat(5_000)))? == "response.completed"
+            }
+        }
+    }
+}
+
+test "a WebSocket message that doesn't fit in max_memory closes the socket" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, Asked.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_counted(listener, openresponses.ServeConfig { max_memory: 50_000 }) }
+            defer std.tasks.Task.cancel(move server)
+            let small = dial(port)?
+            defer http.WsConn.abort(move small)
+            small.send_text(r#"{"type":"response.create","model":"m","input":"one"}"#, std.sys.Clock.now() + 5_000_000_000)?
+            assert next_text(mut small)?.contains("response.created")
+            let big = dial(port)?
+            defer http.WsConn.abort(move big)
+            let text = "x".repeat(60_000)
+            big.send_text("{\"type\":\"response.create\",\"model\":\"m\",\"input\":\"${text}\"}", std.sys.Clock.now() + 5_000_000_000)?
+            let heard = next_text(mut big)?
+            assert heard.contains("busy")
+            assert ((try next_text(mut big)).ok() ?? "closed") == "closed"
+        }
+    }
+}
+
+/// The order in which the model was asked, by who asked.
+priv shareable service Order {
+    fn note(who: str);
+    fn seen() -> Vec<str>;
+}
+
+priv layer Order.Memory: Order {
+    let names: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn note(who: str) { std.sync.Shared.with_mutex(names) { mut n => n.push(who.clone()) } }
+    fn seen() -> Vec<str> { std.sync.Shared.with_mutex(names) { mut n => n.clone() } }
+}
+
+/// The canned model, taking 300 ms, noting who asked: the request says.
+priv layer Slow: openresponses.Responder needs { openresponses.Responder, Order, std.sys.Clock } {
+    fn respond(turn: openresponses.Turn, mut w: openresponses.ResponseWriter) -> openresponses.Finish fails { openresponses.ApiError, openresponses.Disconnected } {
+        Order.note(if std.json.encode(turn.request.input).contains("bob") { "bob" } else { "ann" })
+        std.sys.Clock.sleep(std.time.millis(300))
+        openresponses.Responder.respond(turn, mut w)?
+    }
+    ..
+}
+
+priv fn key_at(port: u16, key: str) -> openresponses.Client {
+    openresponses.Client { base_url: "http://127.0.0.1:${port}/v1", api_key: .Some(openresponses.Secret.new(key)) }
+}
+
+test "those who ask take turns for the streams" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, Order.Memory } {
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let keys: Vec<(str, openresponses.Secret)> = [("ann", openresponses.Secret.new("ann-key")), ("bob", openresponses.Secret.new("bob-key"))]
+        scope {
+            let server = fork {
+                provide { openresponses.conformance.Canned, Slow, openresponses.Store.Memory(100), openresponses.Access.Keys(keys) } {
+                    let _ = (try openresponses.serve(openresponses.ServeConfig { streams: 1 }, listener)).ok()
+                }
+            }
+            defer std.tasks.Task.cancel(move server)
+            let a1 = fork { (try streamed(key_at(port, "ann-key"), ask("ann 1"))).ok() }
+            let a2 = fork { (try streamed(key_at(port, "ann-key"), ask("ann 2"))).ok() }
+            let a3 = fork { (try streamed(key_at(port, "ann-key"), ask("ann 3"))).ok() }
+            std.sys.Clock.sleep(std.time.millis(100))
+            let b = (try streamed(key_at(port, "bob-key"), ask("bob"))).ok()
+            assert b == .Some("response.completed")
+            assert std.tasks.Task.join_ok(move a1) == .Some("response.completed")
+            assert std.tasks.Task.join_ok(move a2) == .Some("response.completed")
+            assert std.tasks.Task.join_ok(move a3) == .Some("response.completed")
+            // In order of arrival Bob would be last.
+            assert Order.seen() == ["ann", "ann", "bob", "ann"]
+        }
+    }
+}

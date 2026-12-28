@@ -23,6 +23,8 @@ priv struct SocketState {
     waiting: Vec<str> = []
     /// The response being written, or 0.
     stream: u64 = 0
+    /// The size of the message it answers.
+    answering: u64 = 0
     last: Option<LastTurn> = .None
     opened: u64
     /// When it opened, or the last response written for it ended.
@@ -41,8 +43,28 @@ priv const MAX_WAITING: u64 = 64
 /// How long a closing connection has to take what is left to send.
 priv const CLOSE_NS: u64 = 10_000_000_000
 
+/// The close code for a connection the server can't take more from now.
+priv const WS_CLOSE_TRY_AGAIN_LATER: u16 = 1013
+
+/// The bytes `s` holds, for `max_memory`.
+priv fn socket_size(s: SocketState) -> u64 {
+    let n = s.rx.len() + s.tx.len() + s.answering
+    if s.partial is .Some(p) { n += p.len() }
+    for w in s.waiting { n += w.len() }
+    n
+}
+
+/// Lets go of what `s` has read, and closes it: what it sent doesn't fit.
+priv fn refuse_socket(mut s: SocketState) {
+    s.rx = std.bytes.Bytes.new()
+    s.partial = .None
+    s.waiting = []
+    queue_text(mut s, error_message(busy()))
+    close_socket(mut s, WS_CLOSE_TRY_AGAIN_LATER)
+}
+
 /// Holds the sockets that arrive until `jobs` closes.
-priv fn serve_sockets(config: openresponses.ServeConfig, arrivals: std.sync.Channel<Arrival>, jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn serve_sockets(config: openresponses.ServeConfig, arrivals: std.sync.Channel<Arrival>, jobs: std.sync.Channel<u8>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return refuse_sockets(arrivals, jobs) }
     let sockets: Vec<SocketState> = []
     let events: Vec<std.sys.PollEvent> = []
@@ -56,14 +78,22 @@ priv fn serve_sockets(config: openresponses.ServeConfig, arrivals: std.sync.Chan
             if sockets.len() < config.max_sockets && watch_socket(mut poll, a.fd) { read_messages(mut state, config) } else { state.dead = true }
             sockets.push(state)
         }
+        // What the rest of the server holds, and these sockets.
+        let others = std.sync.Shared.with_mutex(boxes) { mut b => b.held }
+        let mine: u64 = 0
+        for s in sockets { mine += socket_size(s) }
         let i: u64 = 0
         while i < sockets.len() {
             let s = sockets.swap_remove(i) ?? break
             let ready = false
             for e in events { if e.token.raw == s.fd.to_u64() { ready = true } }
+            let before = socket_size(s)
             if ready { read_socket(mut s, config) }
+            let after = socket_size(s)
+            if after > before && std.u64.saturating_add(others, mine - before + after) > config.max_memory { refuse_socket(mut s) }
             if stopping { close_socket(mut s, http.WS_CLOSE_GOING_AWAY) }
             step_socket(mut s, config, jobs, boxes)
+            mine = mine - before + socket_size(s)
             if s.dead || stopping {
                 drop_box(boxes, s.stream)
                 // Which takes it off the poll queue too.
@@ -74,6 +104,7 @@ priv fn serve_sockets(config: openresponses.ServeConfig, arrivals: std.sync.Chan
                 i += 1
             }
         }
+        std.sync.Shared.with_mutex(boxes) { mut b => b.socket_held = mine }
         if stopping { break }
         let _ = std.sys.Poll.wait(mut poll, mut events, .Some(TICK_MS * 1_000_000)) catch {
             std.sys.IoError { .. } => {
@@ -87,7 +118,7 @@ priv fn serve_sockets(config: openresponses.ServeConfig, arrivals: std.sync.Chan
 }
 
 /// Without a poll queue there are no WebSockets: closes what arrives.
-priv fn refuse_sockets(arrivals: std.sync.Channel<Arrival>, jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Clock } {
+priv fn refuse_sockets(arrivals: std.sync.Channel<Arrival>, jobs: std.sync.Channel<u8>) needs { std.sys.Net, std.sys.Clock } {
     loop {
         let stopping = jobs.is_closed()
         let arrived: Vec<Arrival> = []
@@ -192,7 +223,7 @@ priv fn queue_text(mut s: SocketState, text: str) {
 }
 
 /// Passes on what the response being written has to send, starts on the next message, and sends.
-priv fn step_socket(mut s: SocketState, config: openresponses.ServeConfig, jobs: std.sync.Channel<Job>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) needs { std.sys.Net, std.sys.Clock } {
+priv fn step_socket(mut s: SocketState, config: openresponses.ServeConfig, jobs: std.sync.Channel<u8>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) needs { std.sys.Net, std.sys.Clock } {
     if !s.closing && s.stream != 0 {
         match take_box(boxes, s.stream) {
             .Some(box) => {
@@ -200,6 +231,7 @@ priv fn step_socket(mut s: SocketState, config: openresponses.ServeConfig, jobs:
                 if box.ended {
                     s.last = box.last.clone()
                     s.stream = 0
+                    s.answering = 0
                     s.active = std.sys.Clock.now()
                 }
             },
@@ -221,7 +253,8 @@ priv fn step_socket(mut s: SocketState, config: openresponses.ServeConfig, jobs:
         } else if !s.waiting.is_empty() {
             let message = s.waiting.remove(0) ?? ""
             s.stream = open_box(boxes)
-            let _ = jobs.send(Job.Socket { stream: s.stream, message, owner: s.owner.clone(), last: s.last.clone() })
+            s.answering = message.len()
+            queue_job(jobs, boxes, s.owner, Job.Socket { stream: s.stream, message, owner: s.owner.clone(), last: s.last.clone() })
         }
     }
     flush_socket(mut s)
