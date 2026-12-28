@@ -19,13 +19,23 @@ pub struct openresponses.ServeConfig {
     /// The most WebSockets open at once, which `max_connections` doesn't count. Past it, new ones
     /// are closed.
     pub max_sockets: u64 = 1_024
+    /// The most of `max_sockets` that one owner may have open.
+    pub owner_sockets: u64 = 256
+    /// The most responses over HTTP, and compactions, that one owner may have waiting or being
+    /// written at once. Past it, a request is refused with `429`.
+    pub owner_responses: u64 = 256
     /// The largest request, or WebSocket message.
-    pub max_body: u64 = 33_554_432
+    pub max_body: u64 = 16_777_216
     /// The most bytes that requests and what is yet to be sent may take at once: HTTP bodies, from
     /// their head on (`max_body` for one of unknown length), WebSockets' messages, and output
     /// waiting for a client. Past it, a request is refused with `503`, a WebSocket that needs more
     /// is closed, and a stream that needs more is dropped.
     pub max_memory: u64 = 2_147_483_648
+    /// The most of `max_memory` that one owner may take, in the same way.
+    ///
+    /// An owner is whoever `Access` names. Under `Access.Open` everybody is one, so the `owner_`
+    /// limits are the whole server's.
+    pub owner_memory: u64 = 536_870_912
     /// How long an idle keep-alive connection stays open.
     pub idle_ms: u64 = 30_000
     /// How long a WebSocket may stay open.
@@ -86,7 +96,7 @@ pub fn openresponses.serve(config: openresponses.ServeConfig, listener: std.os.F
     defer std.sync.Channel.release(move jobs)
     let arrivals: std.sync.Channel<Arrival> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move arrivals)
-    let boxes = std.sync.Shared.new_mutex<Outboxes>(Outboxes { max_memory: config.max_memory })
+    let boxes = std.sync.Shared.new_mutex<Outboxes>(Outboxes { max_memory: config.max_memory, owner_memory: config.owner_memory })
     defer std.sync.Shared.release_mutex(move boxes)
     // Half of the threads at most, so that streams have some whatever the machine.
     let workers = std.num.max(1, std.num.min(config.workers, http.WorkerPool.max_workers() / 2))
@@ -163,6 +173,7 @@ priv fn job_loop(jobs: std.sync.Channel<u8>, boxes: std.sync.Shared<std.sync.Mut
                     let _ = put_box(boxes, stream, "data: [DONE]\n\n")
                 }
                 end_box(boxes, stream, .None)
+                end_response(boxes, owner)
             },
             .Socket { stream, message, owner, last } => {
                 let kept = answer_message(message, owner, last, stream, boxes)
@@ -184,11 +195,11 @@ priv layer HttpExchange(config: openresponses.ServeConfig, arrivals: std.sync.Ch
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         let posted = req.method() is .Post && (meta.route_id == POST_RESPONSES || meta.route_id == POST_COMPACT)
         if !posted { return .Proceed }
-        let _ = admit(config, req) catch {
+        let owner = admit(config, req) catch {
             e => return .Reply(json_response(e.status, std.json.encode(ErrorEnvelope { error: e.error.clone() }))),
         }
         // `on_close` takes this away, so that a stream isn't begun for a client that has left.
-        if !open_conn(boxes, meta.conn_id.slot.to_u64(), meta.conn_id.raw(), body_size(config, req)) {
+        if !open_conn(boxes, meta.conn_id.slot.to_u64(), meta.conn_id.raw(), body_size(config, req), owner) {
             return .Reply(json_response(503, std.json.encode(ErrorEnvelope { error: busy().error.clone() })))
         }
         .Proceed
@@ -231,6 +242,10 @@ priv fn answer_post(config: openresponses.ServeConfig, meta: http.RequestMeta, r
     // A page can send other types without the browser asking the server first.
     if !kind.starts_with("application/json") { fail openresponses.ApiError { status: 415, error: openresponses.ErrorBody { kind: .Some(.InvalidRequest), message: "Content-Type must be application/json." } } }
     let body = std.bytes.to_str(req.body_bytes()) catch { _ => fail openresponses.ApiError.invalid("The body isn't UTF-8.", .None) }
+    if !begin_response(boxes, owner, config.owner_responses) { fail too_many() }
+    // A stream's job ends the response.
+    let streamed = false
+    defer if !streamed { end_response(boxes, owner) }
     if meta.route_id == POST_COMPACT {
         return json_reply(200, std.json.encode(compact(body, owner)?))
     }
@@ -238,16 +253,24 @@ priv fn answer_post(config: openresponses.ServeConfig, meta: http.RequestMeta, r
     let streaming = decode_request<StreamFlag>(body)?.stream ?? false
     let turn = prepare(asked, owner, .None)?
     let response = new_response(turn)?
+    let slot = meta.conn_id.slot.to_u64()
     if !streaming {
-        return match run_turn(turn, owner, response, .Discard) {
+        // So that a model long in writing finds out that the client has gone.
+        return match run_turn(turn, owner, response, .Watch { slot, conn: meta.conn_id.raw(), boxes: boxes.share() }) {
             .Response { error: .Some(e), .. } => refuse(e),
             .Response { response: done, .. } => json_reply(200, std.json.encode(done)),
             .Gone => http.Outcome.Abort,
         }
     }
-    let .Some(stream) = open_conn_box(boxes, meta.conn_id.slot.to_u64(), meta.conn_id.raw()) else { return http.Outcome.Abort }
+    let .Some(stream) = open_conn_box(boxes, slot, meta.conn_id.raw()) else { return http.Outcome.Abort }
+    streamed = true
     queue_job(jobs, boxes, owner, Job.Sse { stream, turn, owner: owner.clone(), response })
     http.Outcome.Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(stream) }
+}
+
+/// The refusal of a request from somebody who has `owner_responses` already.
+priv fn too_many() -> openresponses.ApiError {
+    openresponses.ApiError { status: 429, error: openresponses.ErrorBody { kind: .Some(.TooManyRequests), message: "Too many responses at once. Wait for one to end." } }
 }
 
 @derive(std.Json, Copy)

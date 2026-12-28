@@ -75,13 +75,20 @@ priv fn serve_sockets(config: openresponses.ServeConfig, arrivals: std.sync.Chan
         let _ = arrivals.drain(mut arrived)
         for a in arrived {
             let state = SocketState { fd: a.fd, owner: a.owner.clone(), rx: a.buffered.clone(), opened: std.sys.Clock.now(), active: std.sys.Clock.now() }
-            if sockets.len() < config.max_sockets && watch_socket(mut poll, a.fd) { read_messages(mut state, config) } else { state.dead = true }
+            let theirs: u64 = 0
+            for s in sockets { if s.owner == a.owner && !s.dead { theirs += 1 } }
+            let room = sockets.len() < config.max_sockets && theirs < config.owner_sockets
+            if room && watch_socket(mut poll, a.fd) { read_messages(mut state, config) } else { state.dead = true }
             sockets.push(state)
         }
-        // What the rest of the server holds, and these sockets.
-        let others = std.sync.Shared.with_mutex(boxes) { mut b => b.held }
+        // What the rest of the server holds, and these sockets, in all and by owner.
+        let (others, others_owned) = std.sync.Shared.with_mutex(boxes) { mut b => (b.held, b.owners.clone()) }
         let mine: u64 = 0
-        for s in sockets { mine += socket_size(s) }
+        let owned: Map<str, u64> = Map.new()
+        for s in sockets {
+            mine += socket_size(s)
+            owned.insert(s.owner.clone(), (owned.get_cloned(s.owner) ?? 0) + socket_size(s))
+        }
         let i: u64 = 0
         while i < sockets.len() {
             let s = sockets.swap_remove(i) ?? break
@@ -90,10 +97,19 @@ priv fn serve_sockets(config: openresponses.ServeConfig, arrivals: std.sync.Chan
             let before = socket_size(s)
             if ready { read_socket(mut s, config) }
             let after = socket_size(s)
-            if after > before && std.u64.saturating_add(others, mine - before + after) > config.max_memory { refuse_socket(mut s) }
+            if after > before {
+                let theirs = (owned.get_cloned(s.owner) ?? 0) - before + after
+                let http = match others_owned.get_view(s.owner) {
+                    .Some(u) => u.held,
+                    .None => 0,
+                }
+                if std.u64.saturating_add(others, mine - before + after) > config.max_memory || std.u64.saturating_add(http, theirs) > config.owner_memory { refuse_socket(mut s) }
+            }
             if stopping { close_socket(mut s, http.WS_CLOSE_GOING_AWAY) }
             step_socket(mut s, config, jobs, boxes)
-            mine = mine - before + socket_size(s)
+            let now = socket_size(s)
+            mine = mine - before + now
+            owned.insert(s.owner.clone(), (owned.get_cloned(s.owner) ?? 0) - before + now)
             if s.dead || stopping {
                 drop_box(boxes, s.stream)
                 // Which takes it off the poll queue too.
@@ -104,7 +120,11 @@ priv fn serve_sockets(config: openresponses.ServeConfig, arrivals: std.sync.Chan
                 i += 1
             }
         }
-        std.sync.Shared.with_mutex(boxes) { mut b => b.socket_held = mine }
+        let published = owned.filter { _, n => n > 0 }
+        std.sync.Shared.with_mutex(boxes) { mut b =>
+            b.socket_held = mine
+            b.socket_owned = move published
+        }
         if stopping { break }
         let _ = std.sys.Poll.wait(mut poll, mut events, .Some(TICK_MS * 1_000_000)) catch {
             std.sys.IoError { .. } => {
@@ -252,7 +272,7 @@ priv fn step_socket(mut s: SocketState, config: openresponses.ServeConfig, jobs:
             close_socket(mut s, http.WS_CLOSE_GOING_AWAY)
         } else if !s.waiting.is_empty() {
             let message = s.waiting.remove(0) ?? ""
-            s.stream = open_box(boxes)
+            s.stream = open_box(boxes, s.owner)
             s.answering = message.len()
             queue_job(jobs, boxes, s.owner, Job.Socket { stream: s.stream, message, owner: s.owner.clone(), last: s.last.clone() })
         }

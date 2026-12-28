@@ -54,8 +54,9 @@ pub struct openresponses.Disconnected {}
 
 /// Where a writer's events go.
 priv enum Output {
-    /// Nowhere: only the finished response counts.
-    Discard
+    /// Nowhere, for the HTTP connection `conn` in `slot`, which may go away meanwhile: only the
+    /// finished response counts.
+    Watch { slot: u64, conn: u64, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>> }
     /// To an outbox, which the task that holds the connection sends from.
     Stream { stream: u64, format: Format, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>> }
 }
@@ -80,18 +81,33 @@ priv struct Outboxes {
     socket_held: u64 = 0
     /// `ServeConfig.max_memory`.
     max_memory: u64 = std.u64.MAX
+    /// `ServeConfig.owner_memory`.
+    owner_memory: u64 = std.u64.MAX
+    /// What each owner's HTTP requests hold, and how many responses they have, by owner as
+    /// `Access` names them: the program's names, so a `Map`.
+    owners: Map<str, Holding> = Map.new()
+    /// What each owner's WebSockets hold, as their task last counted it.
+    socket_owned: Map<str, u64> = Map.new()
     /// The responses waiting for a job task, by who asked, the one to go next first.
     queue: Vec<Waiting> = []
     /// How many jobs `queue` holds.
     queued: u64 = 0
 }
 
-/// An HTTP connection's request: the connection, its stream or 0, and what was set aside for it.
-@derive(Copy)
+/// An HTTP connection's request: the connection, its stream or 0, and what was set aside for it,
+/// and for whom.
 priv struct Conn {
     conn: u64
     stream: u64
     reserved: u64
+    owner: str
+}
+
+/// What one owner has of the server.
+@derive(Copy)
+priv struct Holding {
+    held: u64 = 0
+    responses: u64 = 0
 }
 
 /// The jobs of one of those who asked, in order.
@@ -101,6 +117,8 @@ priv struct Waiting {
 }
 
 priv struct Outbox {
+    /// Whose it is.
+    owner: str
     messages: Vec<str> = []
     /// Their size, for `MAX_OUTBOX`.
     size: u64 = 0
@@ -116,24 +134,61 @@ priv struct Outbox {
 /// taken for gone.
 priv const MAX_OUTBOX: u64 = 67_108_864
 
-/// Whether `n` more bytes fit in `max_memory`.
-priv fn has_room(b: Outboxes, n: u64) -> bool {
-    std.u64.saturating_add(std.u64.saturating_add(b.held, b.socket_held), n) <= b.max_memory
+/// Whether `n` more bytes of `owner`'s fit in `max_memory`, and in their share of it.
+priv fn has_room(b: Outboxes, owner: str, n: u64) -> bool {
+    if std.u64.saturating_add(std.u64.saturating_add(b.held, b.socket_held), n) > b.max_memory { return false }
+    let sockets = b.socket_owned.get_cloned(owner) ?? 0
+    std.u64.saturating_add(std.u64.saturating_add(holding(b, owner).held, sockets), n) <= b.owner_memory
+}
+
+priv fn holding(b: Outboxes, owner: str) -> Holding { b.owners.get_cloned(owner) ?? Holding {} }
+
+/// Changes what `owner` has with `f`.
+priv fn change_holding(mut b: Outboxes, owner: str, f: (mut Holding) -> ()) {
+    let u = b.owners.remove(owner) ?? Holding {}
+    f(mut u)
+    if u.held > 0 || u.responses > 0 { b.owners.insert(owner.clone(), u) }
+}
+
+/// Counts `n` more bytes held for `owner`.
+priv fn add_held(mut b: Outboxes, owner: str, n: u64) {
+    b.held = std.u64.saturating_add(b.held, n)
+    change_holding(mut b, owner) { mut u => u.held = std.u64.saturating_add(u.held, n) }
+}
+
+/// Counts `n` bytes fewer held for `owner`.
+priv fn sub_held(mut b: Outboxes, owner: str, n: u64) {
+    b.held = std.u64.saturating_sub(b.held, n)
+    change_holding(mut b, owner) { mut u => u.held = std.u64.saturating_sub(u.held, n) }
 }
 
 /// Takes the box of `stream` away, and what it held.
 priv fn forget_box(mut b: Outboxes, stream: u64) {
-    if b.boxes.remove(stream) is .Some(box) { b.held = std.u64.saturating_sub(b.held, box.size) }
+    if b.boxes.remove(stream) is .Some(box) { sub_held(mut b, box.owner, box.size) }
 }
 
-/// Opens a box, and answers its stream.
-priv fn open_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) -> u64 {
+/// Opens a box for `owner`, and answers its stream.
+priv fn open_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, owner: str) -> u64 {
     std.sync.Shared.with_mutex(boxes) { mut b =>
         let id = b.next
         b.next += 1
-        b.boxes.insert(id, Outbox {})
+        b.boxes.insert(id, Outbox { owner: owner.clone() })
         id
     }
+}
+
+/// Counts a response begun for `owner`, unless they have `max` already.
+priv fn begin_response(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, owner: str, max: u64) -> bool {
+    std.sync.Shared.with_mutex(boxes) { mut b =>
+        if holding(b, owner).responses >= max { return false }
+        change_holding(mut b, owner) { mut u => u.responses += 1 }
+        true
+    }
+}
+
+/// Counts a response of `owner`'s that has ended.
+priv fn end_response(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, owner: str) {
+    std.sync.Shared.with_mutex(boxes) { mut b => change_holding(mut b, owner) { mut u => u.responses = std.u64.saturating_sub(u.responses, 1) } }
 }
 
 /// Puts `text` in the box of `stream`. Answers `false` once the client has gone, or when the
@@ -141,12 +196,12 @@ priv fn open_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>) -> u64 {
 priv fn put_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64, text: str) -> bool {
     std.sync.Shared.with_mutex(boxes) { mut b =>
         let .Some(box) = b.boxes.remove(stream) else { return false }
-        if box.size + text.len() > MAX_OUTBOX || !has_room(b, text.len()) {
-            b.held = std.u64.saturating_sub(b.held, box.size)
+        if box.size + text.len() > MAX_OUTBOX || !has_room(b, box.owner, text.len()) {
+            sub_held(mut b, box.owner, box.size)
             return false
         }
         box.size += text.len()
-        b.held += text.len()
+        add_held(mut b, box.owner, text.len())
         box.messages.push(text.clone())
         b.boxes.insert(stream, box)
         true
@@ -168,25 +223,35 @@ priv fn take_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64) 
     std.sync.Shared.with_mutex(boxes) { mut b =>
         let found = b.boxes.remove(stream)
         if found is .Some(box) {
-            b.held = std.u64.saturating_sub(b.held, box.size)
-            if !box.ended { b.boxes.insert(stream, Outbox {}) }
+            sub_held(mut b, box.owner, box.size)
+            if !box.ended { b.boxes.insert(stream, Outbox { owner: box.owner.clone() }) }
         }
         found
     }
 }
 
-/// Lets in a request on connection `conn` in `slot`, setting `size` bytes aside for it, if they
-/// fit. The slot's earlier request is over, whether or not that was reported.
-priv fn open_conn(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, slot: u64, conn: u64, size: u64) -> bool {
+/// Lets in `owner`'s request on connection `conn` in `slot`, setting `size` bytes aside for it, if
+/// they fit. The slot's earlier request is over, whether or not that was reported.
+priv fn open_conn(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, slot: u64, conn: u64, size: u64, owner: str) -> bool {
     std.sync.Shared.with_mutex(boxes) { mut b =>
         if b.conns.remove(slot) is .Some(old) {
-            b.held = std.u64.saturating_sub(b.held, old.reserved)
+            sub_held(mut b, old.owner, old.reserved)
             forget_box(mut b, old.stream)
         }
-        if !has_room(b, size) { return false }
-        b.held += size
-        b.conns.insert(slot, Conn { conn, stream: 0, reserved: size })
+        if !has_room(b, owner, size) { return false }
+        add_held(mut b, owner, size)
+        b.conns.insert(slot, Conn { conn, stream: 0, reserved: size, owner: owner.clone() })
         true
+    }
+}
+
+/// Whether connection `conn` in `slot` is still there.
+priv fn conn_open(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, slot: u64, conn: u64) -> bool {
+    std.sync.Shared.with_mutex(boxes) { mut b =>
+        match b.conns.get_view(slot) {
+            .Some(c) => c.conn == conn,
+            .None => false,
+        }
     }
 }
 
@@ -196,7 +261,7 @@ priv fn open_conn_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, slot: u6
         if b.conns.get_cloned(slot) is .Some(c) && c.conn == conn {
             let id = b.next
             b.next += 1
-            b.boxes.insert(id, Outbox {})
+            b.boxes.insert(id, Outbox { owner: c.owner.clone() })
             b.conns.insert(slot, Conn { stream: id, ..c })
             Option<u64>.Some(id)
         } else {
@@ -210,7 +275,7 @@ priv fn close_conn(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, slot: u64, 
     std.sync.Shared.with_mutex(boxes) { mut b =>
         if b.conns.get_cloned(slot) is .Some(c) && c.conn == conn {
             let _ = b.conns.remove(slot)
-            b.held = std.u64.saturating_sub(b.held, c.reserved)
+            sub_held(mut b, c.owner, c.reserved)
             forget_box(mut b, c.stream)
         }
     }
@@ -233,7 +298,7 @@ priv fn pull_box(boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>, stream: u64, 
             box.taken = end
             if end == whole {
                 box.size -= whole
-                b.held = std.u64.saturating_sub(b.held, whole)
+                sub_held(mut b, box.owner, whole)
                 box.first += 1
                 box.taken = 0
             }
@@ -378,11 +443,7 @@ pub fn openresponses.ResponseWriter.event(mut w: openresponses.ResponseWriter, e
 
 /// Fails `Disconnected` once the client has gone, for a responder that is long in writing.
 pub fn openresponses.ResponseWriter.check(w: openresponses.ResponseWriter) fails { openresponses.Disconnected } {
-    let gone = match w.output {
-        .Discard => false,
-        .Stream { stream, boxes, .. } => std.sync.Shared.with_mutex(boxes) { mut b => !b.boxes.contains(stream) },
-    }
-    if gone { fail openresponses.Disconnected {} }
+    if !still_there(w.output) { fail openresponses.Disconnected {} }
 }
 
 /// Adds `delta` to the open item's text, and answers the item's id.
@@ -446,7 +507,7 @@ priv fn send(mut w: openresponses.ResponseWriter, move event: openresponses.Even
     let n = w.sequence
     w.sequence += 1
     let sent = match w.output {
-        .Discard => true,
+        .Watch { .. } => still_there(w.output),
         .Stream { stream, format, boxes } => {
             let e = numbered(event, n)
             put_box(boxes, stream, match format {
@@ -456,6 +517,14 @@ priv fn send(mut w: openresponses.ResponseWriter, move event: openresponses.Even
         },
     }
     if !sent { fail openresponses.Disconnected {} }
+}
+
+/// Whether the client that `output` is for is still there.
+priv fn still_there(output: Output) -> bool {
+    match output {
+        .Watch { slot, conn, boxes } => conn_open(boxes, slot, conn),
+        .Stream { stream, boxes, .. } => std.sync.Shared.with_mutex(boxes) { mut b => b.boxes.contains(stream) },
+    }
 }
 
 /// `e` as one server-sent event.

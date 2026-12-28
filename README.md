@@ -190,11 +190,12 @@ A `Responder` writes its answer once, and the client gets it as JSON, as an even
   the last so many conversations, up to 512 MiB of them and 128 MiB of one owner's (`Store.MemoryLimited` takes other
   `StoreLimits`); write a `Store` layer to keep them elsewhere.
 - A call that `tool_choice` or `allowed_tools` rules out fails the response.
-- When the client goes away, the next write fails with `Disconnected`.
+- When the client goes away, the next write fails with `Disconnected`, with streaming or without.
 - `Access` names who sent a request, and nobody can go on from somebody else's response. `Access.Open` lets anyone in.
 - Requests from web pages are refused unless their origin is in `ServeConfig.allowed_origins`.
-- A request may refer to an item only once. At most `ServeConfig.max_sockets` WebSockets are open at once, and one without a message for `socket_idle_ms` (10 minutes) is closed.
-- Request bodies, WebSocket messages and output waiting for a client share `ServeConfig.max_memory` (2 GiB). A request that doesn't fit is refused with `503`.
+- A request may refer to an item only once. At most `ServeConfig.max_sockets` WebSockets are open at once, 256 of one owner's (`owner_sockets`), and one without a message for `socket_idle_ms` (10 minutes) is closed.
+- A request or WebSocket message is at most `max_body` (16 MiB). Request bodies, WebSocket messages and output waiting for a client share `ServeConfig.max_memory` (2 GiB), and one owner may take 512 MiB of it (`owner_memory`). A request that doesn't fit is refused with `503`.
+- One owner may have 256 responses over HTTP waiting or being written at once (`owner_responses`); past that, a request is refused with `429`. An owner is whoever `Access` names, so under `Access.Open` these are limits on everybody together.
 - Streams and WebSockets take turns by who asked, as `Access` names them, so one client's many requests don't keep the others waiting. Requests without streaming go to `workers` in the order they come.
 - `Access.check` is asked before a request's body is read, and again to answer it.
 - `/responses/compact` works once `Responder.compact` is written.

@@ -52,8 +52,8 @@ The server takes requests from anyone, and the client and `relay` take whatever 
 - What `relay` tells its client of a refusal goes through `upstream_refusal`, and of a failed response only that it failed. `relay_events` checks for its client before each event, since the events that `ResponseWriter.event` drops don't.
 - `run` calls nothing that `tool_choice` rules out.
 - Every wait has an end: a WebSocket closes after `socket_idle_ms` without a message, and a `Client` gives up on a response after `total_ms`.
-- Everything a client can make the server hold counts towards `max_memory`: `Outboxes.held` (bodies set aside by `open_conn`, and the boxes) and `socket_held` (`socket_size`). A new buffer that a client fills is added there.
-- Streams and WebSockets wait in `Outboxes.queue`, and `next_job` takes turns among owners. Requests without streaming go to `http`'s workers in arrival order.
+- Everything a client can make the server hold counts towards `max_memory`, and towards its owner's `owner_memory`: `Outboxes.held` and `owners` (bodies set aside by `open_conn`, and the boxes, through `add_held` and `sub_held`) and `socket_held` and `socket_owned` (`socket_size`). A new buffer that a client fills is added there.
+- Streams and WebSockets wait in `Outboxes.queue`, and `next_job` takes turns among owners. Requests without streaming go to `http`'s workers in arrival order, and watch their connection (`Output.Watch`). An owner has at most `owner_responses` HTTP responses (`begin_response`) and `owner_sockets` WebSockets.
 - `Store` keys are only this server's own ids (`new_id`), and owners are `Access`'s names, so `Store.Memory` may use a `Map`. It counts conversations as JSON, which is how it keeps them, and one owner's can't push out another's.
 - A `Client` sends its API key over `http:` only to this machine, and reads an event stream's lines itself, up to `max_body`: `http.SseParser` refuses a line over 1 MiB.
 - Already safe: JSON nesting stops at 128 levels, `HttpStream` follows no redirects, `retrieve` ids and Mantle regions are allow-listed, `Secret` shows as `<redacted>`.

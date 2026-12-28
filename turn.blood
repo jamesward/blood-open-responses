@@ -156,7 +156,7 @@ priv fn run_turn(turn: openresponses.Turn, owner: str, move response: openrespon
     let result = try write_response(turn, owner, mut w, error_event)
     let openresponses.ResponseWriter { output: out, .. } = move w
     match move out {
-        .Discard => (),
+        .Watch { boxes, .. } => std.sync.Shared.release_mutex(move boxes),
         .Stream { boxes, .. } => std.sync.Shared.release_mutex(move boxes),
     }
     match move result {
