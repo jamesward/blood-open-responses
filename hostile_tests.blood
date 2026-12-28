@@ -419,3 +419,33 @@ test "one owner's conversations don't push out another's, and kept bytes are bou
         assert openresponses.Store.load("resp_bob_18")?.is_none()
     }
 }
+
+/// A model that asks for `n` calls in every response.
+priv layer Greedy(n: u64): openresponses.Api {
+    fn create(_req: openresponses.Request) -> openresponses.Response fails { openresponses.ClientError } {
+        let output = [openresponses.Item.FunctionCall(openresponses.FunctionCall { id: "fc_${i}", call_id: "call_${i}", name: "count", arguments: "{}" }) for i in 0..n]
+        openresponses.Response { id: "r", status: .Completed, model: "m", output }
+    }
+    fn compact(_req: openresponses.CompactRequest) -> openresponses.CompactedResponse fails { openresponses.ClientError } {
+        fail openresponses.ClientError.Protocol { detail: "not here" }
+    }
+}
+
+priv layer CountedCalls: openresponses.Functions needs { Asked } {
+    fn call(_name: str, _arguments: str) -> str {
+        Asked.note()
+        "counted"
+    }
+}
+
+test "the function loop makes only so many calls, and none whose answers would go nowhere" {
+    provide { Asked.Memory, Greedy(100), CountedCalls } {
+        let limit = try { openresponses.run(openresponses.Request.new("m", "hi"), 3, 5)?.turns } catch {
+            openresponses.TooManyTurns { limit } => limit * 100,
+            e => fail e,
+        }
+        assert limit == 300
+        // Five in each of the first two responses, none in the last.
+        assert Asked.times() == 10
+    }
+}

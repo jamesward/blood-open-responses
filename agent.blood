@@ -29,11 +29,12 @@ pub struct openresponses.TooManyTurns { pub limit: u64 }
 
 /// Asks for a response to `req`, calls the functions the model asks for in order, and repeats with
 /// their answers, for at most `max_turns` responses. A `tool_choice` that forces a call holds for
-/// the first response only, or the loop couldn't end.
+/// the first response only, or the loop couldn't end. At most `max_calls` of a response's calls are
+/// made: the model is told that the rest weren't. Calls in the last response allowed aren't made.
 ///
 /// Each request carries the conversation so far, so it works with `store: false`, where a
 /// reasoning model needs `include: [.ReasoningEncryptedContent]` to keep its reasoning.
-pub fn openresponses.run(req: openresponses.Request, max_turns: u64 = 10) -> openresponses.Run needs { openresponses.Api, openresponses.Functions } fails { openresponses.ClientError, openresponses.TooManyTurns } {
+pub fn openresponses.run(req: openresponses.Request, max_turns: u64 = 10, max_calls: u64 = 16) -> openresponses.Run needs { openresponses.Api, openresponses.Functions } fails { openresponses.ClientError, openresponses.TooManyTurns } {
     let next = req.clone()
     for turn in 1..max_turns + 1 {
         let response = openresponses.Api.create(next)?
@@ -41,14 +42,20 @@ pub fn openresponses.run(req: openresponses.Request, max_turns: u64 = 10) -> ope
         // A response cut short may hold a call whose arguments aren't whole.
         let calls = if response.status is .Completed { response.function_calls() } else { [] }
         if calls.is_empty() { return openresponses.Run { response, transcript: next.input, turns: turn } }
+        // Their answers would go nowhere.
+        if turn == max_turns { break }
+        let made: u64 = 0
         for call in calls {
             // The other server is trusted to hold its model to `tool_choice` no more than a model is.
-            let answer = if choice_allows(next.tool_choice, call.name) {
+            let answer = if !choice_allows(next.tool_choice, call.name) {
+                "Error: tool_choice doesn't allow '${call.name}'"
+            } else if made >= max_calls {
+                "Error: only ${max_calls} calls are made for one response"
+            } else {
+                made += 1
                 openresponses.Functions.call(call.name, call.arguments) catch {
                     openresponses.FunctionFailed { message } => "Error: ${message}",
                 }
-            } else {
-                "Error: tool_choice doesn't allow '${call.name}'"
             }
             next.input.items.push(openresponses.InputItem.function_output(call.call_id, answer))
         }

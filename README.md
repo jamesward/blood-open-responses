@@ -129,7 +129,7 @@ fn weather(client: openresponses.Client, model: str) -> str needs { openresponse
 }
 ```
 
-`run` stops after ten responses unless told otherwise. Its result also has the whole transcript. The model is told of a
+`run` stops after ten responses, and makes at most 16 calls for one response, unless told otherwise. Its result also has the whole transcript. The model is told of a
 `FunctionFailed` and may try again.
 
 ### Test without a model
