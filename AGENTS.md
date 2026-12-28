@@ -49,7 +49,7 @@ The server takes requests from anyone, and the client and `relay` take whatever 
 - Keys from the network go in a `std.SecureMap` (`id_map`), never a `Map` or `Set`, whose hash is unseeded. A type that `std.json` reads can't draw a seed, so it hashes no keys: `Metadata` keeps a list and sorts to find repeats.
 - `pull` hands `http` at most `MAX_PULL` bytes: it closes a stream with more than 256 KiB queued.
 - `Outboxes.conns` is keyed by connection slot, because `http` doesn't report a connection lost mid-body.
-- What `relay` tells its client of a refusal goes through `upstream_refusal`.
+- What `relay` tells its client of a refusal goes through `upstream_refusal`, and of a failed response only that it failed. `relay_events` checks for its client before each event, since the events that `ResponseWriter.event` drops don't.
 - `run` calls nothing that `tool_choice` rules out.
 - Every wait has an end: a WebSocket closes after `socket_idle_ms` without a message, and a `Client` gives up on a response after `total_ms`.
 - Everything a client can make the server hold counts towards `max_memory`: `Outboxes.held` (bodies set aside by `open_conn`, and the boxes) and `socket_held` (`socket_size`). A new buffer that a client fills is added there.

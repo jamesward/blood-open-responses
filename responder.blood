@@ -498,9 +498,12 @@ pub fn openresponses.relay(client: openresponses.Client, turn: openresponses.Tur
     relay_events(mut s, mut w)?
 }
 
-/// Sends the output events of `s` through `w`, up to the response's end.
+/// Sends the output events of `s` through `w`, up to the response's end. What the other server says
+/// of a failure stays here.
 priv fn relay_events(mut s: openresponses.ResponseStream, mut w: openresponses.ResponseWriter) -> openresponses.Finish needs { openresponses.ClientIo } fails { openresponses.ApiError, openresponses.Disconnected } {
     loop {
+        // Events that `w` drops don't find out that the client has gone.
+        w.check()?
         let got = s.next() catch { e => fail upstream_error(e) }
         let .Some(event) = got else { fail bad_gateway("the upstream response has no end") }
         match event {
@@ -512,14 +515,7 @@ priv fn relay_events(mut s: openresponses.ResponseStream, mut w: openresponses.R
                 }
                 return .Incomplete { reason, usage: e.response.usage }
             },
-            .Failed(e) => {
-                let failed = openresponses.ApiError.model("the upstream response failed")
-                if e.response.error is .Some(error) {
-                    failed.error.code = .Some(error.code.clone())
-                    failed.error.message = error.message.clone()
-                }
-                fail failed
-            },
+            .Failed(_) => fail openresponses.ApiError.model("the upstream response failed"),
             .Error(e) => fail upstream_refusal(e.status ?? 500, e.error.clone()),
             _ => w.event(event)?,
         }
@@ -541,11 +537,13 @@ priv fn upstream_error(e: openresponses.ClientError) -> openresponses.ApiError {
 }
 
 /// What the client of a proxy is told when the other server answers with `status` and `error`,
-/// over HTTP or in an event. What it says of its own credentials or failures stays here.
+/// over HTTP or in an event. What it says of its own credentials or failures stays here, and so
+/// does a refusal that isn't the protocol's error object, which may be any page.
 priv fn upstream_refusal(status: u16, move error: openresponses.ErrorBody) -> openresponses.ApiError {
     if status == 401 || status == 403 { return bad_gateway("the upstream server refused this server's credentials") }
     if status < 400 || status > 599 { return bad_gateway("the upstream server's answer isn't valid") }
     if status >= 500 { return openresponses.ApiError { status, error: openresponses.ErrorBody { kind: .Some(.Server), message: "the upstream server failed" } } }
+    if error.kind.is_none() { return openresponses.ApiError { status, error: openresponses.ErrorBody { kind: .Some(.InvalidRequest), message: "the upstream server refused the request" } } }
     openresponses.ApiError { status, error }
 }
 

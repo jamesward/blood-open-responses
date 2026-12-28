@@ -504,3 +504,97 @@ test "a stream's events may be longer than a megabyte, up to max_body" {
         assert small is .Err(.Protocol { .. }) || small is .Err(.Transport { .. })
     }
 }
+
+/// Answers a request on each connection with the next of `answers`, as they are.
+priv fn answer_each(listener: std.os.Fd, answers: Vec<str>) needs { std.sys.Net } fails { std.sys.IoError } {
+    for answer in answers {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let got = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(got.view_of()).ends_with("}") {
+            if std.sys.Net.recv_upto(fd, mut got, 65_536)? == 0 { break }
+        }
+        std.sys.Net.send(fd, std.bytes.of_str(answer).view_of())?
+    }
+}
+
+test "what a proxy's upstream says of a failure stays with the proxy" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let upstream = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move upstream)
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let upstream_port = std.sys.Net.local_port(upstream)?
+        let failed = r#"{"type":"response.failed","sequence_number":0,"response":{"id":"r","object":"response","status":"failed","model":"m","output":[],"error":{"code":"db-7","message":"INTERNAL host db-7"}}}"#
+        let page = "<h1>INTERNAL host db-7</h1>"
+        let answers: Vec<str> = [
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: ${failed}\n\n",
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: ${page.len()}\r\n\r\n${page}",
+        ]
+        scope {
+            let other = fork {
+                let _ = (try answer_each(upstream, answers)).ok()
+            }
+            let server = fork {
+                provide { openresponses.conformance.Relay(client_at(upstream_port)), openresponses.Store.Memory(1), openresponses.Access.Open } {
+                    let _ = (try openresponses.serve(openresponses.ServeConfig {}, listener)).ok()
+                }
+            }
+            defer std.tasks.Task.cancel(move server)
+            let first = try client_at(port).create(ask("hi"))
+            let second = try client_at(port).create(ask("hi"))
+            std.tasks.Task.join_ok(move other)
+            assert first is .Err(.Refused { error, .. }) && !"${error}".contains("db-7")
+            assert second is .Err(.Refused { error, .. }) && error.status == 400 && !"${error}".contains("db-7")
+        }
+    }
+}
+
+/// Answers one request with an event stream of `response.in_progress`, which a proxy doesn't pass
+/// on, every 50 ms for 10 s. Answers how long it went on.
+priv fn progress_once(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).ends_with("}") {
+        if std.sys.Net.recv_upto(fd, mut got, 65_536)? == 0 { break }
+    }
+    let started = std.sys.Clock.now()
+    let event = r#"{"type":"response.in_progress","sequence_number":0,"response":{"id":"r","object":"response","status":"in_progress","model":"m","output":[]}}"#
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").view_of())?
+    for _ in 0..200 {
+        std.sys.Clock.sleep(std.time.millis(50))
+        let sent = try std.sys.Net.send(fd, std.bytes.of_str("data: ${event}\n\n").view_of())
+        if sent.is_err() { break }
+    }
+    (std.sys.Clock.now() - started) / 1_000_000
+}
+
+test "a proxy stops once its client has gone, though nothing has been passed on" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let upstream = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move upstream)
+        let listener = openresponses.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let upstream_port = std.sys.Net.local_port(upstream)?
+        scope {
+            let other = fork { (try progress_once(upstream)).ok() ?? 0 }
+            let server = fork {
+                provide { openresponses.conformance.Relay(client_at(upstream_port)), openresponses.Store.Memory(1), openresponses.Access.Open } {
+                    let _ = (try openresponses.serve(openresponses.ServeConfig {}, listener)).ok()
+                }
+            }
+            defer std.tasks.Task.cancel(move server)
+            let first = try {
+                let s = client_at(port).stream(ask("hi"))?
+                defer openresponses.ResponseStream.close(move s)
+                s.next()?
+            }
+            let lasted = std.tasks.Task.join_ok(move other)
+            assert first is .Ok(.Some(.Created(_)))
+            assert lasted > 0 && lasted < 5_000
+        }
+    }
+}
