@@ -18,7 +18,7 @@ priv fn load_conversation(id: str, owner: str, last: Option<LastTurn>) -> openre
 }
 
 /// Checks `req` and loads what it goes on from.
-priv fn prepare(req: openresponses.Request, owner: str, last: Option<LastTurn>) -> openresponses.Turn needs { openresponses.Store } fails { openresponses.ApiError } {
+priv fn prepare(req: openresponses.Request, owner: str, last: Option<LastTurn>) -> openresponses.Turn needs { openresponses.Store, std.sys.Random } fails { openresponses.ApiError } {
     if (req.background ?? false) { fail openresponses.ApiError.invalid("this server doesn't run responses in the background", .Some("background")) }
     let earlier = match req.previous_response_id {
         .Some(id) => Option<openresponses.Conversation>.Some(load_conversation(id, owner, last)?),
@@ -36,22 +36,23 @@ priv fn prepare(req: openresponses.Request, owner: str, last: Option<LastTurn>) 
 }
 
 /// The conversation `earlier` with `new` after it, references replaced by the items.
-priv fn whole_input(earlier: Option<openresponses.Conversation>, new: openresponses.Input) -> Vec<openresponses.InputItem> fails { openresponses.ApiError } {
+priv fn whole_input(earlier: Option<openresponses.Conversation>, new: openresponses.Input) -> Vec<openresponses.InputItem> needs { std.sys.Random } fails { openresponses.ApiError } {
     let items = match earlier {
         .Some(c) => c.items.clone(),
         .None => Vec.new<openresponses.InputItem>(),
     }
-    // Where each id is, the first time.
-    let places: Map<str, u64> = Map.new()
+    // Where each id is, the first time. The ids are the client's, so the map is seeded.
+    let places: std.SecureMap<str, u64> = id_map()?
     for i in 0..items.len() {
         if items[i].id() is .Some(id) && !places.contains(id) { places.insert(id.clone(), i) }
     }
     // Once each, or a small request could name a large item over and over and fill the memory.
-    let referenced: Set<str> = Set.new()
+    let referenced: std.SecureMap<str, ()> = id_map()?
     for item in new.items {
         if item is .Reference(r) {
             let .Some(i) = places.get_cloned(r.id) else { fail openresponses.ApiError.not_found("Item with id '${r.id}' not found in the conversation.", .Some("input")) }
-            if !referenced.insert(r.id.clone()) { fail openresponses.ApiError.invalid("Item with id '${r.id}' is referenced more than once.", .Some("input")) }
+            if referenced.contains(r.id) { fail openresponses.ApiError.invalid("Item with id '${r.id}' is referenced more than once.", .Some("input")) }
+            referenced.insert(r.id.clone(), ())
             items.push(items[i].clone())
         } else {
             if item.id() is .Some(id) && !places.contains(id) { places.insert(id.clone(), items.len()) }
@@ -64,18 +65,24 @@ priv fn whole_input(earlier: Option<openresponses.Conversation>, new: openrespon
 
 /// Every function's answer must be to a call. The calls may be hidden in a compacted
 /// conversation, so with one there's nothing to check.
-priv fn check_outputs(items: Vec<openresponses.InputItem>) fails { openresponses.ApiError } {
-    let calls: Set<str> = Set.new()
+priv fn check_outputs(items: Vec<openresponses.InputItem>) needs { std.sys.Random } fails { openresponses.ApiError } {
+    let calls: std.SecureMap<str, ()> = id_map()?
     for item in items {
         match item {
             .Compaction(_) => return,
-            .FunctionCall(c) => { let _ = calls.insert(c.call_id.clone()) },
+            .FunctionCall(c) => calls.insert(c.call_id.clone(), ()),
             .FunctionOutput(o) => if !calls.contains(o.call_id) {
                 fail openresponses.ApiError.invalid("No function call found for function_call_output with call_id '${o.call_id}'.", .Some("input"))
             },
             _ => (),
         }
     }
+}
+
+/// An empty map for ids that a client or another server chose. A plain `Map`'s hash is the same
+/// every time, so ids picked to collide would make each lookup slow.
+priv fn id_map<V>() -> std.SecureMap<str, V> needs { std.sys.Random } fails { openresponses.ApiError } {
+    std.SecureMap.new<str, V>() catch { std.sys.IoError { .. } => fail openresponses.ApiError.server("no randomness") }
 }
 
 /// `prefix` and 128 random bits.
