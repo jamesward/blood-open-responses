@@ -115,7 +115,7 @@ pub fn openresponses.ClientError.transient(e: openresponses.ClientError) -> bool
 }
 
 /// What a client's calls need. Provide `http.DnsLookup`, and `http.tls.Live` for `https:` or
-/// `http.TlsNone` without.
+/// `http.TlsNone` without. `http.tls.Live` needs a `tls.Tls` layer, such as `tls.Unaudited`.
 pub bundle openresponses.ClientIo = { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
 
 /// Asks for a response and waits for all of it.
@@ -139,7 +139,7 @@ pub fn openresponses.Client.retrieve(c: openresponses.Client, id: str) -> openre
 priv fn is_id(id: str) -> bool {
     for i in 0..id.len() {
         let b = id.byte(i)
-        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { return false }
     }
     true
 }
@@ -277,9 +277,7 @@ priv fn decode_event(text: str) -> openresponses.Event fails { openresponses.Cli
 /// The start of `text`, for an error message.
 priv fn excerpt(text: str) -> str {
     if text.len() <= 500 { return text.clone() }
-    let end: u64 = 500
-    while !text.is_char_boundary(end) { end -= 1 }
-    "${text[0..end]}…"
+    "${text[0..std.text.floor_char_boundary(text, 500)]}…"
 }
 
 priv fn post_request(c: openresponses.Client, path: str, body: str, accept: str) -> http.ClientRequest fails { openresponses.ClientError } {
@@ -313,7 +311,7 @@ priv fn in_clear(url: str) -> bool {
     if !name.starts_with("127.") { return true }
     for i in 0..name.len() {
         let b = name.byte(i)
-        if !((b >= '0' && b <= '9') || b == '.') { return true }
+        if !(std.text.is_ascii_digit(b) || b == '.') { return true }
     }
     false
 }

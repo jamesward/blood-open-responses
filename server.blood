@@ -196,11 +196,11 @@ priv layer HttpExchange(config: openresponses.ServeConfig, arrivals: std.sync.Ch
         let posted = req.method() is .Post && (meta.route_id == POST_RESPONSES || meta.route_id == POST_COMPACT)
         if !posted { return .Proceed }
         let owner = admit(config, req) catch {
-            e => return .Reply(json_response(e.status, std.json.encode(ErrorEnvelope { error: e.error.clone() }))),
+            e => return .Reply(http.Response.json(e.status, ErrorEnvelope { error: e.error.clone() })),
         }
         // `on_close` takes this away, so that a stream isn't begun for a client that has left.
         if !open_conn(boxes, meta.conn_id.slot.to_u64(), meta.conn_id.raw(), body_size(config, req), owner) {
-            return .Reply(json_response(503, std.json.encode(ErrorEnvelope { error: busy().error.clone() })))
+            return .Reply(http.Response.json(503, ErrorEnvelope { error: busy().error.clone() }))
         }
         .Proceed
     }
@@ -247,7 +247,7 @@ priv fn answer_post(config: openresponses.ServeConfig, meta: http.RequestMeta, r
     let streamed = false
     defer if !streamed { end_response(boxes, owner) }
     if meta.route_id == POST_COMPACT {
-        return json_reply(200, std.json.encode(compact(body, owner)?))
+        return .Reply(http.Response.json(200, compact(body, owner)?))
     }
     let asked = decode_request<openresponses.Request>(body)?
     let streaming = decode_request<StreamFlag>(body)?.stream ?? false
@@ -258,7 +258,7 @@ priv fn answer_post(config: openresponses.ServeConfig, meta: http.RequestMeta, r
         // So that a model long in writing finds out that the client has gone.
         return match run_turn(turn, owner, response, .Watch { slot, conn: meta.conn_id.raw(), boxes: boxes.share() }) {
             .Response { error: .Some(e), .. } => refuse(e),
-            .Response { response: done, .. } => json_reply(200, std.json.encode(done)),
+            .Response { response: done, .. } => .Reply(http.Response.json(200, done)),
             .Gone => http.Outcome.Abort,
         }
     }
@@ -311,9 +311,7 @@ priv fn admit(config: openresponses.ServeConfig, req: http.Request) -> str needs
     if req.header("origin") is .Some(origin) && !config.allowed_origins.contains("*") && !config.allowed_origins.contains(origin) {
         fail openresponses.ApiError { status: 403, error: openresponses.ErrorBody { kind: .Some(.InvalidRequest), message: "This origin isn't allowed." } }
     }
-    let sent = req.header("authorization") ?? ""
-    let token = if sent.len() > 7 && sent.is_char_boundary(7) && sent[0..7].lower() == "bearer " { Option<str>.Some(sent[7..sent.len()].trim()) } else { Option<str>.None }
-    openresponses.Access.check(token)?
+    openresponses.Access.check(req.bearer())?
 }
 
 /// The head that turns `req`'s connection into a WebSocket.
@@ -329,12 +327,6 @@ priv fn upgrade_head(req: http.Request) -> http.ResponseHead fails { openrespons
     }
 }
 
-priv fn json_response(status: u16, body: str) -> http.Response {
-    http.Response { status, content_type: "application/json", headers: "", body: http.Body.Text(body.clone()) }
-}
-
-priv fn json_reply(status: u16, body: str) -> http.Outcome { http.Outcome.Reply(json_response(status, body)) }
-
 priv fn refuse(e: openresponses.ApiError) -> http.Outcome {
-    json_reply(e.status, std.json.encode(ErrorEnvelope { error: e.error.clone() }))
+    .Reply(http.Response.json(e.status, ErrorEnvelope { error: e.error.clone() }))
 }

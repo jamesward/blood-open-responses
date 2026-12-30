@@ -232,7 +232,7 @@ test "what isn't Open Responses over HTTP" {
 priv fn soon() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + 5_000_000_000 }
 
 /// The next text message on `c`, or how it closed.
-priv fn next_text(mut c: http.WsConn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+priv fn next_text(mut c: http.WsConn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError } {
     loop {
         match c.next_event(soon())? {
             .Some(.Message(.Text(t))) => return t.clone(),
@@ -243,7 +243,7 @@ priv fn next_text(mut c: http.WsConn) -> str needs { std.sys.Net, std.sys.Poll, 
 }
 
 test "a WebSocket answers in order, refuses what it can't read, and closes at its time limit" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, Seen.Memory } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.TlsNone, tls.Disabled, http.DnsLookup, Seen.Memory } {
         let listener = openresponses.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?

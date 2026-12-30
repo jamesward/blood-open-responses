@@ -34,11 +34,6 @@ impl std.Show for openresponses.OpenAiConfigError {
 pub fn openresponses.OpenAiConfig.from_env() -> openresponses.OpenAiConfig needs { std.sys.Env } fails { openresponses.OpenAiConfigError } {
     let key = env_value("OPENAI_API_KEY") ?? fail openresponses.OpenAiConfigError.MissingApiKey
     let config = openresponses.OpenAiConfig { api_key: openresponses.Secret.new(key) }
-    if env_value("OPENAI_BASE_URL") is .Some(base) { config.base_url = trim_slash(base) }
+    if env_value("OPENAI_BASE_URL") is .Some(base) { config.base_url = std.text.strip_suffix(base, "/") catch { NotFound {} => base } }
     config
-}
-
-/// `url` without a last slash.
-priv fn trim_slash(url: str) -> str {
-    if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
 }

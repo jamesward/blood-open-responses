@@ -20,7 +20,7 @@ priv fn collect(c: openresponses.Client, req: openresponses.Request) -> openresp
 
 @timeout(ms: 120000)
 test "openai: a response, whole and streamed" {
-    provide { std.sys.Host, http.tls.Live, http.DnsLookup } {
+    provide { std.sys.Host, tls.Unaudited, http.tls.Live, http.DnsLookup } {
         let .Some((client, model)) = configured()? else { return }
         let req = openresponses.Request.new(model, "Reply with the word pong and nothing else.")
         assert client.create(req)?.text_output().lower().contains("pong")
@@ -30,7 +30,7 @@ test "openai: a response, whole and streamed" {
 
 @timeout(ms: 120000)
 test "openai: a function call and its answer" {
-    provide { std.sys.Host, http.tls.Live, http.DnsLookup } {
+    provide { std.sys.Host, tls.Unaudited, http.tls.Live, http.DnsLookup } {
         let .Some((client, model)) = configured()? else { return }
         provide { openresponses.Api.Http(client), readme.Forecast } {
             let run = openresponses.run(readme.weather_request(model)?)?
@@ -42,7 +42,7 @@ test "openai: a function call and its answer" {
 
 @timeout(ms: 120000)
 test "openai: going on from a stored response" {
-    provide { std.sys.Host, http.tls.Live, http.DnsLookup } {
+    provide { std.sys.Host, tls.Unaudited, http.tls.Live, http.DnsLookup } {
         let .Some((client, model)) = configured()? else { return }
         let first = client.create(openresponses.Request.new(model, "Remember the word marmalade. Reply with OK."))?
         assert client.retrieve(first.id)?.id == first.id
@@ -52,7 +52,7 @@ test "openai: going on from a stored response" {
 }
 
 test "a wrong key is refused as unauthenticated" {
-    provide { std.sys.Host, http.tls.Live, http.DnsLookup } {
+    provide { std.sys.Host, tls.Unaudited, http.tls.Live, http.DnsLookup } {
         if (std.sys.Env.var("OPENAI_API_KEY") ?? "").is_empty() { return }
         let client = openresponses.OpenAiConfig { api_key: openresponses.Secret.new("sk-wrong") }.client()
         assert (try client.create(openresponses.Request.new("gpt-5.4-nano", "hi"))) is .Err(.Refused { kind: .Unauthenticated, .. })

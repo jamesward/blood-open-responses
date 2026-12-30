@@ -21,11 +21,11 @@ deps: [
     Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     // For `https:`, Bedrock included.
     Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Dep { name: "tls", source: .Blood, caps: [.Fs] }
 ]
 grants: [
-    Grant { via: ["http", "schedule"], caps: [.Clock] }
-    Grant { via: ["http", "tls"], caps: [.Fs] }
-    Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+    Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
 ]
 ```
 
@@ -43,7 +43,8 @@ fn haiku(client: openresponses.Client, model: str) -> str needs { openresponses.
 ```
 
 A client is `openresponses.Client { base_url: "https://…/v1", api_key: .Some(openresponses.Secret.new(key)) }`. Provide
-`http.DnsLookup`, and `http.tls.Live` for `https:` or `http.TlsNone` for `http:` only. An API key goes over `http:` only
+`http.DnsLookup`, and `http.tls.Live` for `https:` or `http.TlsNone` for `http:` only. `http.tls.Live` needs a `tls.Tls`
+layer, such as `tls.Unaudited`: provide it once, in `main` or a test. An API key goes over `http:` only
 to this machine (`localhost`, `127.0.0.1`, `[::1]`).
 
 A request has every field of the specification. To go on from a response, set `previous_response_id`, or with
@@ -205,7 +206,7 @@ Not supported: `background` responses, and TLS, which is for a proxy in front.
 ### Put a server in front of Bedrock
 
 ```blood
-layer Bedrock(config: openresponses.MantleConfig): openresponses.Responder needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+layer Bedrock(config: openresponses.MantleConfig): openresponses.Responder needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     fn respond(turn: openresponses.Turn, mut w: openresponses.ResponseWriter) -> openresponses.Finish fails { openresponses.ApiError, openresponses.Disconnected } {
         provide { http.tls.Live, http.DnsLookup } { openresponses.relay(config.client(), turn, mut w)? }
     }
