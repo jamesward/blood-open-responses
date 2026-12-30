@@ -11,7 +11,7 @@ priv fn kit_image() -> str { "blood-open-responses-kit:${KIT_COMMIT}" }
 priv fn ensure_kit_image() needs { testcontainers.Engine } fails { testcontainers.Error } {
     if testcontainers.image_exists(kit_image())? { return }
     let dockerfile = """
-FROM oven/bun:1.3-slim
+FROM oven/bun:1.5-slim
 ADD https://github.com/openresponses/openresponses/archive/${KIT_COMMIT}.tar.gz /tmp/kit.tgz
 ADD https://registry.npmjs.org/zod/-/zod-3.25.76.tgz /tmp/zod.tgz
 RUN mkdir -p /kit/node_modules/zod && tar -xzf /tmp/kit.tgz -C /kit --strip-components=1 && tar -xzf /tmp/zod.tgz -C /kit/node_modules/zod --strip-components=1
