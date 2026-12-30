@@ -511,7 +511,7 @@ priv fn send(mut w: openresponses.ResponseWriter, move event: openresponses.Even
         .Stream { stream, format, boxes } => {
             let e = numbered(event, n)
             put_box(boxes, stream, match format {
-                .Sse => sse_text(e),
+                .Sse => http.format_sse_event(.Some(e.name()), .None, std.json.encode(e), .None),
                 .Json => std.json.encode(e),
             })
         },
@@ -525,12 +525,6 @@ priv fn still_there(output: Output) -> bool {
         .Watch { slot, conn, boxes } => conn_open(boxes, slot, conn),
         .Stream { stream, boxes, .. } => std.sync.Shared.with_mutex(boxes) { mut b => b.boxes.contains(stream) },
     }
-}
-
-/// `e` as one server-sent event.
-priv fn sse_text(e: openresponses.Event) -> str {
-    // JSON text has no line breaks. A name may only be one line.
-    "event: ${e.name().replace("\n", " ").replace("\r", " ")}\ndata: ${std.json.encode(e)}\n\n"
 }
 
 /// The specification has the server hold a model to `tool_choice`: a call of a function that it

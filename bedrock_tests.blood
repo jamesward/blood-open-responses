@@ -24,7 +24,7 @@ priv fn collect(c: openresponses.Client, req: openresponses.Request) -> openresp
 
 @timeout(ms: 120000)
 test "bedrock: a response, whole and streamed" {
-    provide { std.sys.Host, http.tls.Live, http.DnsLookup } {
+    provide { std.sys.Host, tls.Unaudited, http.tls.Live, http.DnsLookup } {
         let .Some((client, model)) = configured()? else { return }
         let req = openresponses.Request.new(model, "Reply with the word pong and nothing else.")
         assert client.create(req)?.text_output().lower().contains("pong")
@@ -34,7 +34,7 @@ test "bedrock: a response, whole and streamed" {
 
 @timeout(ms: 120000)
 test "bedrock: a function call and its answer" {
-    provide { std.sys.Host, http.tls.Live, http.DnsLookup } {
+    provide { std.sys.Host, tls.Unaudited, http.tls.Live, http.DnsLookup } {
         let .Some((client, model)) = configured()? else { return }
         provide { openresponses.Api.Http(client), readme.Forecast } {
             let run = openresponses.run(readme.weather_request(model)?)?
@@ -46,7 +46,7 @@ test "bedrock: a function call and its answer" {
 
 @timeout(ms: 120000)
 test "bedrock: going on from a stored response" {
-    provide { std.sys.Host, http.tls.Live, http.DnsLookup } {
+    provide { std.sys.Host, tls.Unaudited, http.tls.Live, http.DnsLookup } {
         let .Some((client, model)) = configured()? else { return }
         let first = client.create(openresponses.Request.new(model, "Remember the word marmalade. Reply with OK."))?
         assert client.retrieve(first.id)?.id == first.id
