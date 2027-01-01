@@ -95,7 +95,7 @@ pub fn openresponses.serve(config: openresponses.ServeConfig, listener: std.os.F
     let jobs: std.sync.Channel<u8> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move jobs)
     let arrivals: std.sync.Channel<Arrival> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move arrivals)
+    defer std.sync.Channel.close_drain(move arrivals) { move a => close_arrival(move a) }
     let boxes = std.sync.Shared.new_mutex<Outboxes>(Outboxes { max_memory: config.max_memory, owner_memory: config.owner_memory })
     defer std.sync.Shared.release_mutex(move boxes)
     // Half of the threads at most, so that streams have some whatever the machine.
@@ -112,9 +112,8 @@ pub fn openresponses.serve(config: openresponses.ServeConfig, listener: std.os.F
         let sockets = fork { serve_sockets(config, arrivals, jobs, boxes) }
         let answers = fork { provide { HttpWorker(config, jobs, boxes), http.SseHub.None } { pool.run() } }
         provide { HttpExchange(config, arrivals, boxes), CancelTicker, http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
-            let raw = std.os.from_raw(listener.borrow().raw_fd())
             failure = try {
-                http.serve_exchange_on(raw, http.ServeOptions {
+                http.serve_exchange_on(listener, http.ServeOptions {
                     addr: 0,
                     config: http.Config { max_body: config.max_body, idle_ms: config.idle_ms, read_progress_ms: 10_000, queue_at_cap: true },
                     max_conns: std.num.max(1, config.max_connections),
@@ -126,7 +125,6 @@ pub fn openresponses.serve(config: openresponses.ServeConfig, listener: std.os.F
                 std.sys.IoError { kind, path } => Option<openresponses.ServeError>.Some(.Listener(std.sys.IoError { kind, path })),
                 e => Option<openresponses.ServeError>.Some(.Routes(e)),
             }
-            let _ = std.os.into_raw(move raw)
         }
         // Whoever still writes finds the clients gone.
         std.sync.Shared.with_mutex(boxes) { mut b => b.boxes = Map.new() }
@@ -184,7 +182,7 @@ priv fn job_loop(jobs: std.sync.Channel<u8>, boxes: std.sync.Shared<std.sync.Mut
 }
 
 /// The reactor's side: WebSocket upgrades, and sending event streams.
-priv layer HttpExchange(config: openresponses.ServeConfig, arrivals: std.sync.Channel<Arrival>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>): http.Exchange needs { openresponses.Access } {
+priv layer HttpExchange(config: openresponses.ServeConfig, arrivals: std.sync.Channel<Arrival>, boxes: std.sync.Shared<std.sync.Mutex<Outboxes>>): http.Exchange needs { openresponses.Access, std.sys.Net } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Post, "${config.base}/responses", POST_RESPONSES, http.BodyPlan.Worker {})?
         b.add_with_plan(.Get, "${config.base}/responses", GET_RESPONSES, http.BodyPlan.Buffer {})?
@@ -216,10 +214,19 @@ priv layer HttpExchange(config: openresponses.ServeConfig, arrivals: std.sync.Ch
     }
     fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
         let owner = std.sync.Shared.with_mutex(boxes) { mut b => b.upgrades.remove(meta.conn_id.raw()) } ?? return .Some(move detached)
-        let (_, fd, buffered) = http.DetachedConn.into_raw(move detached)
-        // The channel lives as long as the reactor, so somebody takes it.
-        let _ = arrivals.send(Arrival { fd, buffered, owner })
-        .None
+        match http.DetachedConn.into_fd(move detached) {
+            .Ok((fd, buffered)) => {
+                // The channel lives as long as the reactor, so somebody takes it.
+                match arrivals.send(Arrival { fd, buffered, owner }) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) => close_arrival(item),
+                    .Err(.Closed { item }) => close_arrival(item),
+                }
+                .None
+            },
+            // Only a connection from a custom `Transport` has no descriptor: `http` keeps it.
+            .Err(d) => .Some(d),
+        }
     }
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         pull_box(boxes, flight.raw(), mut out)

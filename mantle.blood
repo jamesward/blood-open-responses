@@ -83,8 +83,8 @@ impl std.Show for openresponses.MantleConfigError {
 /// The key in `AWS_BEARER_TOKEN_BEDROCK` and the region in `AWS_REGION` (`us-east-1` without).
 /// Set `api` on the answer for a model that `/openai/v1` serves.
 pub fn openresponses.MantleConfig.from_env() -> openresponses.MantleConfig needs { std.sys.Env } fails { openresponses.MantleConfigError } {
-    let key = env_value("AWS_BEARER_TOKEN_BEDROCK") ?? fail openresponses.MantleConfigError.MissingApiKey
-    let aws_region = match env_value("AWS_REGION") {
+    let key = std.sys.Env.var_non_empty("AWS_BEARER_TOKEN_BEDROCK") ?? fail openresponses.MantleConfigError.MissingApiKey
+    let aws_region = match std.sys.Env.var_non_empty("AWS_REGION") {
         .Some(code) => openresponses.MantleRegion.parse(code)?,
         .None => openresponses.MantleRegion.us_east_1(),
     }
@@ -93,11 +93,5 @@ pub fn openresponses.MantleConfig.from_env() -> openresponses.MantleConfig needs
 
 /// The model in `BEDROCK_MODEL_ID`.
 pub fn openresponses.mantle_model_from_env() -> str needs { std.sys.Env } fails { openresponses.MantleConfigError } {
-    env_value("BEDROCK_MODEL_ID") ?? fail openresponses.MantleConfigError.MissingModel
-}
-
-/// The variable's value, unless it's empty.
-priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
-    let value = std.sys.Env.var(name) ?? ""
-    if value.is_empty() { .None } else { .Some(value) }
+    std.sys.Env.var_non_empty("BEDROCK_MODEL_ID") ?? fail openresponses.MantleConfigError.MissingModel
 }

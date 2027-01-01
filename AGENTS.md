@@ -39,12 +39,12 @@ Follow the `zen-of-projects` Skill (its "Blood Projects" section); this file rec
 
 `blood-lint.json` allows `unwired_export` (the conformance program makes lint treat this library as a binary, and its public API is the product) and `sleep_in_test` (the tests that sleep wait for real connections to close, which a test clock would skip).
 
-Kept over what Blood 0.0.28 has (checked against `std.sig` and `pkg.sig`):
+Kept over what Blood 0.0.29 has (checked against `std.sig` and `pkg.sig`):
 
 - `Secret`: `std.Redacted<str>` has no `Eq` (`Client` and the configs derive it) and shows as `<REDACTED>`; `std.crypto.Secret` is linear, so a `Client` couldn't be cloned.
 - `codes.blood`'s open enumerations and `tagged.blood`'s tagged unions: `@derive(std.Json)` has no variant that takes an unknown value as sent, which "passed through, never refused" needs.
 - `SseLines`: `http.SseParser` refuses a line over 1 MiB, and a response may be up to `max_body`.
-- `Metadata`'s list: see "Hostile input".
+- `Metadata`'s list: see "Hostile input". `std.Json` reads a `std.BTreeMap<str, T>` and a `std.OrderedMap<str, T>` since 0.0.29, but a `BTreeMap` doesn't keep the pairs in the order they came, and an `OrderedMap` hashes without a seed.
 - `socket.blood`'s WebSocket server and `upgrade_head`: `http` has a WebSocket client (`WsConn`) and frame codecs, but no server-side socket that takes turns among owners and counts towards `max_memory`; `http.write_websocket_upgrade` writes raw bytes, where `upgrade_head` answers through `http.Exchange`.
 - `admit`'s origin check: `http.CorsConfig` answers preflights and adds CORS headers, but doesn't refuse a request from an origin that isn't allowed. `answer_post`'s `Content-Type` check has no `http` helper.
 

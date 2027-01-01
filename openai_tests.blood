@@ -4,9 +4,8 @@ namespace openresponses.openai_tests
 
 /// Where the environment says to go, if it does.
 priv fn configured() -> Option<(openresponses.Client, str)> needs { std.sys.Env } fails { openresponses.OpenAiConfigError } {
-    if (std.sys.Env.var("OPENAI_API_KEY") ?? "").is_empty() { return .None }
-    let model = std.sys.Env.var("OPENAI_MODEL") ?? ""
-    .Some((openresponses.OpenAiConfig.from_env()?.client(), if model.is_empty() { "gpt-5.4-nano" } else { model }))
+    if std.sys.Env.var_non_empty("OPENAI_API_KEY").is_none() { return .None }
+    .Some((openresponses.OpenAiConfig.from_env()?.client(), std.sys.Env.var_non_empty("OPENAI_MODEL") ?? "gpt-5.4-nano"))
 }
 
 priv fn collect(c: openresponses.Client, req: openresponses.Request) -> openresponses.Response needs { openresponses.ClientIo } fails { openresponses.ClientError } {
@@ -53,7 +52,7 @@ test "openai: going on from a stored response" {
 
 test "a wrong key is refused as unauthenticated" {
     provide { std.sys.Host, tls.Unaudited, http.tls.Live, http.DnsLookup } {
-        if (std.sys.Env.var("OPENAI_API_KEY") ?? "").is_empty() { return }
+        if std.sys.Env.var_non_empty("OPENAI_API_KEY").is_none() { return }
         let client = openresponses.OpenAiConfig { api_key: openresponses.Secret.new("sk-wrong") }.client()
         assert (try client.create(openresponses.Request.new("gpt-5.4-nano", "hi"))) is .Err(.Refused { kind: .Unauthenticated, .. })
     }
