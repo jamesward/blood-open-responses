@@ -191,12 +191,7 @@ test "a model stops when its client goes" {
                 },
             }
             openresponses.ResponseStream.close(move s)
-            let waited: u64 = 0
-            while !Seen.gone() && waited < 500 {
-                std.sys.Clock.sleep(std.time.millis(10))
-                waited += 1
-            }
-            assert Seen.gone()
+            assert std.test.wait_until(std.time.seconds(5), std.time.millis(10)) { Seen.gone() }
         }
     }
 }
@@ -289,15 +284,8 @@ priv layer Gathering(n: u64): openresponses.Responder needs { std.sys.Clock } {
     let arrived: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
     fn respond(_turn: openresponses.Turn, mut w: openresponses.ResponseWriter) -> openresponses.Finish fails { openresponses.ApiError, openresponses.Disconnected } {
         std.sync.Shared.with_mutex(arrived) { mut a => a += 1 }
-        for _ in 0..2_000 {
-            let here = std.sync.Shared.with_mutex(arrived) { mut a => a }
-            if here == n {
-                w.text("all here")?
-                return .Completed { usage: .None }
-            }
-            std.sys.Clock.sleep(std.time.millis(5))
-        }
-        w.text("alone")?
+        let together = std.test.wait_until(std.time.seconds(10), std.time.millis(5)) { std.sync.Shared.with_mutex(arrived) { mut a => a } == n }
+        w.text(if together { "all here" } else { "alone" })?
         .Completed { usage: .None }
     }
 }

@@ -119,8 +119,8 @@ priv fn post_and_reset(port: u16, body: str, ms: i64) -> bool needs { std.sys.Ne
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.send(fd, std.bytes.of_str("GET /nowhere HTTP/1.1\r\nHost: x\r\n\r\n${post_text(body)}").view_of())?
-    let until = std.sys.Clock.now() + 2_000_000_000
-    while std.sys.Net.readable(fd)? == 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+    // Stops on an error too, which the check after it reports.
+    let _ = std.test.wait_until(std.time.seconds(2), std.time.millis(5)) { !((try std.sys.Net.readable(fd)) is .Ok(0)) }
     let came = std.sys.Net.readable(fd)? > 0
     std.sys.Clock.sleep(std.time.millis(ms))
     came

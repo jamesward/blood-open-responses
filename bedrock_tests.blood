@@ -6,7 +6,7 @@ namespace openresponses.bedrock_tests
 /// Where the environment says to go, if it does.
 priv fn configured() -> Option<(openresponses.Client, str)> needs { std.sys.Env } fails { openresponses.MantleConfigError } {
     for name in ["AWS_BEARER_TOKEN_BEDROCK", "BEDROCK_MODEL_ID"] {
-        if (std.sys.Env.var(name) ?? "").is_empty() { return .None }
+        if std.sys.Env.var_non_empty(name).is_none() { return .None }
     }
     let config = openresponses.MantleConfig.from_env()?
     if std.sys.Env.var("BEDROCK_MANTLE_API") == .Some("openai") { config.api = .OpenAi }
